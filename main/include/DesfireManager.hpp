@@ -2,6 +2,7 @@
 
 #include "DesfireAccessEvent.hpp"
 #include "DesfireVault.hpp"
+#include "DesfireProvision.hpp"
 #include "mbedtls/ctr_drbg.h"
 #include <mutex>
 #include <optional>
@@ -23,6 +24,10 @@ struct RegistryStatus {
     bool mqttEnabled = false;
     bool vaultExists = false, vaultUnlocked = false, legacyPresent = false, autoPaused = false, reviewRequired = false;
     unsigned pendingSeconds = 0;
+    unsigned provisionPhase = 0; // 0 idle, 1 inspect, 2 await explicit confirmation, 3 armed
+    CardUid provisionUid{};
+    AesKey provisionId{};
+    std::string provisionLabel;
     std::string status;
     std::vector<PublicCard> cards;
 };
@@ -36,6 +41,8 @@ public:
     RegistryStatus snapshot();
     const char* stage(const Credential& credential);
     void cancel();
+    const char* startProvision(std::string_view label);
+    const char* confirmProvision(const CardUid& uid, const AesKey& id, const ProvisionKeys& keys);
     const char* revoke(const CardUid& uid);
     void expire();
     // Set once before the polling task starts. The sink must not call Manager.
@@ -55,7 +62,7 @@ public:
     // experimental flow; suppress legacy TAG_TAP for consumed tags.
     // May notify the dedicated MQTT sink after a registered card check; never a lock event.
     bool handle(INfcReader& reader, const std::vector<uint8_t>& uid,
-                uint8_t sak, bool candidate);
+                uint8_t sak, bool candidate, bool nativeCandidate = false);
 private:
     Manager() = default;
     ~Manager();
@@ -72,6 +79,13 @@ private:
     std::mutex mutex_;
     Registry registry_;
     std::optional<Credential> pending_;
+    struct ProvisionState {
+        unsigned phase = 1;
+        AesKey id{};
+        Credential card{};
+        ProvisionKeys keys{};
+    };
+    std::optional<ProvisionState> provision_;
     int64_t deadline_ = 0;
     bool storageReady_ = false, rngReady_ = false, initialized_ = false;
     bool seedWindow_ = false;

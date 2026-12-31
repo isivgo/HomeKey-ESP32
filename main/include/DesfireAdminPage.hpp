@@ -27,7 +27,7 @@ button{border:1px solid var(--line);background:var(--panel);color:var(--ink);fon
 <main>
 <a href="/misc">← System Settings</a>
 <h1>DESFire NFC cards</h1>
-<p class="muted">AES verification of prepared cards. Experimental: optional verified MQTT events, no local lock command.</p>
+<p class="muted">AES authentication of external cards. Experimental: optional verified MQTT events, no local lock command.</p>
 <noscript><p>JavaScript is required to manage cards.</p></noscript>
 <section class="panel" aria-live="polite">
 <h2>Reader status</h2>
@@ -78,9 +78,27 @@ button{border:1px solid var(--line);background:var(--panel);color:var(--ink);fon
 <h2>Registered cards <span id="count" class="muted"></span></h2>
 <div id="cards" class="list"></div>
 </section>
+<section class="panel" id="provisionPanel" hidden>
+<h2>Prepare a new card on this reader</h2>
+<p class="muted">Experimental, PN532 only. Dedicated blank DESFire EV2/EV3 with factory DES master key and stable UID. Do this on a trusted bench, not in public: factory-key radio traffic can reveal new keys to a nearby eavesdropper. No formatting or automatic retry.</p>
+<div id="inspectForm">
+<label for="provisionName">Cardholder name</label>
+<input id="provisionName" maxlength="40" autocomplete="off">
+<label class="check"><input id="ownedBlank" type="checkbox">This is my unused card with no other purpose.</label>
+<button id="inspectCard" class="primary" type="button">Inspect card (no writes)</button>
+</div>
+<div id="provisionConfirm" hidden>
+<p id="provisionTarget"></p>
+<p>Remove the inspected card. Generate and save the three random AES keys before confirming. The recovery file contains secret keys in plaintext: keep it in a password manager or encrypted storage, not a shared folder.</p>
+<button id="saveCardKeys" type="button">Generate &amp; download private recovery file</button>
+<label class="check"><input id="savedCardKeys" type="checkbox">I have securely saved the file and understand that an interrupted write may leave the card partially prepared.</label>
+<button id="armCard" class="primary" type="button">Confirm one write attempt</button>
+</div>
+<p id="provisionHint" class="muted"></p>
+</section>
 <section class="panel" id="enrollPanel" hidden>
 <h2>Enroll a prepared card</h2>
-<p class="muted">Requires a pre-personalized DESFire AES application, a unique random 128-bit key and a stable 7-byte UID. Use the separate DESFire provisioning utility for blank cards; the access reader only verifies cards.</p>
+<p class="muted">Requires a pre-personalized DESFire AES application, a unique random 128-bit key and a stable 7-byte UID. Use this form for cards already prepared with an external reader or to recover a prepared card that was not registered.</p>
 <form id="enroll" autocomplete="off">
 <label for="label">Cardholder name</label>
 <input id="label" maxlength="40" required autocomplete="off">
@@ -101,7 +119,10 @@ button{border:1px solid var(--line);background:var(--panel);color:var(--ink);fon
 'use strict';
 const byId=id=>document.getElementById(id);
 const headers={'X-Desfire-Admin':'1','Content-Type':'application/json'};
-let state=null,busy=false,refreshing=false,generation=0;
+let state=null,busy=false,refreshing=false,generation=0,cardSecrets=null;
+function clearCardSecrets(){if(cardSecrets){cardSecrets.piccKey='';cardSecrets.adminKey='';cardSecrets.accessKey='';cardSecrets=null}byId('savedCardKeys').checked=false}
+function randomCardKey(){const data=crypto.getRandomValues(new Uint8Array(16));const value=Array.from(data,b=>b.toString(16).padStart(2,'0')).join('');data.fill(0);return value}
+
 function text(id,value){byId(id).textContent=value}
 function node(tag,value,cls){const n=document.createElement(tag);if(value!==undefined)n.textContent=value;if(cls)n.className=cls;return n}
 function setButtons(){
@@ -121,6 +142,9 @@ function setButtons(){
   byId('enableMqtt').disabled=busy||!state||state.mqttEnabled||state.reviewRequired||!state.mqttReady||!state.storageReady||!state.rngReady||!state.supportedReader||!byId('acceptBrokerRisk').checked;
   byId('disableMqtt').disabled=busy||!state||!state.mqttEnabled;
   byId('risk').hidden=!byId('persistent').checked;
+  byId('inspectCard').disabled=!(management&&state.vaultUnlocked&&state.storageReady&&state.supportedReader&&!state.reviewRequired&&state.cards.length<16&&byId('ownedBlank').checked&&byId('provisionName').value.trim());
+  byId('saveCardKeys').disabled=busy||!state||state.provisionPhase!==2;
+  byId('armCard').disabled=busy||!state||state.provisionPhase!==2||!cardSecrets||cardSecrets.session!==state.provisionId||!byId('savedCardKeys').checked;
 }
 async function request(payload){
   if(location.protocol!=='https:')throw Error('Use HTTPS with web authentication enabled in Security. No credentials were sent.');
@@ -137,6 +161,13 @@ function render(){
   cards.replaceChildren();
   byId('enrollPanel').hidden=!(state&&state.storageReady&&state.rngReady&&state.supportedReader&&!state.pendingSeconds);
   byId('pending').hidden=!(state&&state.pendingSeconds>0);
+  const phase=state?.provisionPhase||0;
+  if(cardSecrets&&(!state||phase!==2||cardSecrets.session!==state.provisionId))clearCardSecrets();
+  byId('provisionPanel').hidden=!(state&&state.supportedReader&&((state.storageReady&&state.rngReady&&state.vaultUnlocked&&!state.reviewRequired&&!state.pendingSeconds)||phase));
+  byId('inspectForm').hidden=phase!==0;
+  byId('provisionConfirm').hidden=phase!==2;
+  text('provisionTarget',phase===2?state.provisionLabel+' · UID '+state.provisionUid:'');
+  text('provisionHint',phase===1?'Approach the new card and then remove it.':phase===2?'Save the recovery file before continuing.':phase===3?'Present exactly the inspected card. Keep it still until the result is shown.':'The card is registered only after final AES verification.');
   byId('vaultSecret').hidden=!(state&&!state.vaultUnlocked);
   byId('reviewWrap').hidden=!(state&&state.reviewRequired);
   byId('legacyWrap').hidden=!(state&&state.legacyPresent&&!state.vaultExists);
@@ -160,7 +191,7 @@ function render(){
   text('mqttStatus',(state.mqttEnabled?'Enabled for this boot':'Disabled')+' · '+(state.mqttReady?'Secure connection ready':(!state.mqttVerifiedTransport?'Verified TLS and valid broker credentials required':!state.mqttConnected?'Broker disconnected':!state.clockReady?'Clock not synchronized':'Invalid or conflicting topic')));
   text('mqttTopic',state.mqttTopic?'Topic: '+state.mqttTopic:'No valid topic');
   text('details','Storage: '+(state.storageReady?'ready':'unavailable')+' · Secure RNG: '+(state.rngReady?'ready':'unavailable')+' · '+(state.supportedReader?'PN532':'Unsupported reader'));
-  text('countdown','Present the prepared card within '+state.pendingSeconds+' s. One authentication attempt; remove it afterward.');
+  text('countdown',phase===1?'Inspect a blank card within '+state.pendingSeconds+' s.':phase===2?'Confirm within '+state.pendingSeconds+' s; no writes yet.':phase===3?'Write window: '+state.pendingSeconds+' s. One attempt only.':'Present the prepared card within '+state.pendingSeconds+' s. One authentication attempt; remove it afterward.');
   if(!state.cards.length)cards.append(node('p','No cards registered.','muted'));
   for(const card of state.cards){
     const row=node('div',undefined,'card'), info=node('div');
@@ -190,7 +221,7 @@ async function mutate(payload){
   busy=true;++generation;setButtons();text('notice','');
   try{await request(payload);text('notice','Request accepted.')}
   catch(e){text('notice',e.message||'Request failed.')}
-  finally{if('key' in payload)payload.key='';if('backup' in payload)payload.backup='';busy=false;setButtons();await refresh()}
+  finally{for(const key of ['key','backup','piccKey','adminKey','accessKey'])if(key in payload)payload[key]='';busy=false;setButtons();await refresh()}
 }
 function recoveryKey(){const value=byId('vaultKey').value;byId('vaultKey').value='';byId('vaultKey').type='password';return value}
 for(const id of ['vaultKey','savedRecovery','legacyRisk','restoreRisk','restoreFile','reviewed']){
@@ -246,7 +277,32 @@ byId('enroll').addEventListener('submit',async e=>{
   byId('key').value='';
   await mutate({action:'stage',label,aid,keyNo,key,persistent,acceptFlashRisk});
 });
-window.addEventListener('pagehide',()=>{byId('key').value='';byId('vaultKey').value=''});
+for(const id of ['provisionName','ownedBlank','savedCardKeys'])for(const event of ['input','change'])byId(id).addEventListener(event,setButtons);
+byId('inspectCard').addEventListener('click',()=>{
+  if(byId('inspectCard').disabled)return;
+  const label=byId('provisionName').value.trim();
+  if(new TextEncoder().encode(label).length>40){text('notice','Name is limited to 40 UTF-8 bytes.');return}
+  clearCardSecrets();mutate({action:'provision_inspect',label,ownedBlankCard:true});
+});
+byId('saveCardKeys').addEventListener('click',()=>{
+  if(byId('saveCardKeys').disabled)return;
+  clearCardSecrets();
+  try {
+    const keys={session:state.provisionId,uid:state.provisionUid,piccKey:randomCardKey(),adminKey:randomCardKey(),accessKey:randomCardKey()};
+    if(new Set([keys.piccKey,keys.adminKey,keys.accessKey]).size!==3)throw Error('Random key generation failed');
+    const file={format:'homekey-desfire-recovery-v1',uid:keys.uid,label:state.provisionLabel,aid_on_wire:'014B48',keyNo:1,picc_admin:keys.piccKey,app_admin:keys.adminKey,access_key:keys.accessKey,phase:'keys_saved_before_mutation'};
+    const blob=new Blob([JSON.stringify(file,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),link=document.createElement('a');
+    link.href=url;link.download='desfire-recovery-'+keys.uid+'.json';link.click();URL.revokeObjectURL(url);
+    cardSecrets=keys;text('notice','Check the private recovery file is safely saved before confirming.');
+  }catch(e){clearCardSecrets();text('notice',e.message||'Unable to create recovery file.')}
+  setButtons();
+});
+byId('armCard').addEventListener('click',async()=>{
+  if(byId('armCard').disabled||!confirm('Write only the inspected blank card? The keys and card permissions will change permanently.'))return;
+  const payload={action:'provision_confirm',...cardSecrets,savedCardRecovery:true,confirmWrite:true};
+  clearCardSecrets();await mutate(payload);
+});
+window.addEventListener('pagehide',()=>{byId('key').value='';byId('vaultKey').value='';clearCardSecrets()});
 refresh();
 setInterval(refresh,2000);
 </script>

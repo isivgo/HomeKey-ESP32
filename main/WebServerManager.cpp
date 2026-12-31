@@ -623,6 +623,12 @@ esp_err_t WebServerManager::handleDesfireCards(httpd_req_t *req) {
   data.addString("mqttTopic", mqtt.topic.c_str());
   data.addBool("supportedReader", instance->m_configManager.getConfig<espConfig::misc_config_t>().nfcReaderType == 0);
   data.addNumber("pendingSeconds", state.pendingSeconds);
+  data.addNumber("provisionPhase", state.provisionPhase);
+  if (state.provisionPhase) {
+    data.addString("provisionUid", fmt::format("{:02X}", fmt::join(state.provisionUid, "")).c_str());
+    data.addString("provisionId", fmt::format("{:02X}", fmt::join(state.provisionId, "")).c_str());
+    data.addString("provisionLabel", state.provisionLabel.c_str());
+  }
   data.addString("status", state.status.c_str());
   data.withArray("cards", [&](JsonBuilder& array) {
     for (const auto& card : state.cards) {
@@ -686,7 +692,7 @@ esp_err_t WebServerManager::handleDesfireMutation(httpd_req_t *req) {
     ~WipeKeys() {
       cJSON* field = nullptr;
       cJSON_ArrayForEach(field, root) {
-        if (field->string && strcmp(field->string, "key") == 0 && cJSON_IsString(field))
+        if (field->string && (strcmp(field->string, "key") == 0 || strcmp(field->string, "piccKey") == 0 || strcmp(field->string, "adminKey") == 0 || strcmp(field->string, "accessKey") == 0) && cJSON_IsString(field))
           desfire::wipe(field->valuestring, strlen(field->valuestring));
       }
     }
@@ -699,7 +705,26 @@ esp_err_t WebServerManager::handleDesfireMutation(httpd_req_t *req) {
   const auto action = stringValue("action");
   auto& manager = desfire::Manager::instance();
   const char* error = nullptr;
-  if (action == "stage") {
+  if (action == "provision_inspect" || action == "provision_confirm") {
+    if (instance->m_configManager.getConfig<espConfig::misc_config_t>().nfcReaderType != 0)
+      return sendJsonError(req, "Native DESFire personalization requires PN532");
+    if (action == "provision_inspect") {
+      if (!cJSON_IsTrue(value("ownedBlankCard"))) return sendJsonError(req, "Confirm dedicated owned blank card");
+      error = manager.startProvision(stringValue("label"));
+    } else {
+      desfire::ProvisionKeys keys;
+      desfire::CardUid uid{};
+      desfire::AesKey id{};
+      if (!cJSON_IsTrue(value("savedCardRecovery")) || !cJSON_IsTrue(value("confirmWrite")) ||
+          !desfire::decodeHex(stringValue("uid"), uid.data(), uid.size()) ||
+          !desfire::decodeHex(stringValue("session"), id.data(), id.size()) ||
+          !desfire::decodeHex(stringValue("piccKey"), keys.picc.data(), keys.picc.size()) ||
+          !desfire::decodeHex(stringValue("adminKey"), keys.admin.data(), keys.admin.size()) ||
+          !desfire::decodeHex(stringValue("accessKey"), keys.access.data(), keys.access.size()))
+        return sendJsonError(req, "Save recovery keys and explicitly confirm card write");
+      error = manager.confirmProvision(uid, id, keys);
+    }
+  } else if (action == "stage") {
     if (instance->m_configManager.getConfig<espConfig::misc_config_t>().nfcReaderType != 0)
       return sendJsonError(req, "DESFire enrollment currently requires PN532");
     desfire::Credential card;

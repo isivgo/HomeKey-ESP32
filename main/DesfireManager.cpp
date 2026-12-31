@@ -35,6 +35,7 @@ Manager& Manager::instance() {
 
 Manager::~Manager() {
     pending_.reset();
+    provision_.reset();
     wipe(vaultKey_.data(), vaultKey_.size());
     if (nvs_) nvs_close(nvs_);
     mbedtls_ctr_drbg_free(&drbg_);
@@ -57,7 +58,7 @@ bool Manager::initRng() {
     wifi_mode_t mode = WIFI_MODE_NULL;
     if (esp_wifi_get_mode(&mode) != ESP_ERR_WIFI_NOT_INIT) return false;
     mbedtls_ctr_drbg_init(&drbg_);
-    const unsigned char personalization[] = "HomeKey-ESP32 DESFire v0.9.5";
+    const unsigned char personalization[] = "HomeKey-ESP32 DESFire v0.9.6";
     bootloader_random_enable();
     seedWindow_ = true;
     const int result = mbedtls_ctr_drbg_seed(&drbg_, entropy, this,
@@ -112,7 +113,8 @@ void Manager::begin() {
 }
 
 void Manager::expireLocked(int64_t now) {
-    if (pending_ && now >= deadline_) {
+    if ((pending_ || provision_) && now >= deadline_) {
+        provision_.reset();
         pending_.reset();
         deadline_ = 0;
         status_ = "Enrollment expired";
@@ -137,7 +139,13 @@ RegistryStatus Manager::snapshot() {
     out.legacyPresent = legacyPresent_;
     out.autoPaused = autoPaused_;
     out.reviewRequired = reviewRequired_;
-    out.pendingSeconds = pending_ ? static_cast<unsigned>((deadline_ - now + 999999) / 1000000) : 0;
+    out.pendingSeconds = (pending_ || provision_) ? static_cast<unsigned>((deadline_ - now + 999999) / 1000000) : 0;
+    if (provision_) {
+        out.provisionPhase = provision_->phase;
+        out.provisionUid = provision_->card.uid;
+        out.provisionId = provision_->id;
+        out.provisionLabel = std::string(provision_->card.name());
+    }
     out.status = status_;
     for (const auto& c : registry_.entries())
         out.cards.push_back({c.uid, std::string(c.name()), c.persistent, c.revoked});
@@ -151,7 +159,7 @@ void Manager::setEventSink(EventSink sink) {
 
 const char* Manager::setMqttEnabled(bool enabled) {
     std::scoped_lock lock(mutex_);
-    if (enabled && (!storageReady_ || !rngReady_ || !eventSink_ || reviewRequired_))
+    if (enabled && (provision_ || !storageReady_ || !rngReady_ || !eventSink_ || reviewRequired_))
         return "Secure authentication unavailable";
     mqttEnabled_ = enabled;
     autoPaused_ = !enabled; // an explicit operator disable must not be undone by HA
@@ -174,7 +182,7 @@ const char* Manager::stage(const Credential& c) {
     std::scoped_lock lock(mutex_);
     expireLocked(esp_timer_get_time());
     if (!storageReady_ || !rngReady_) return "Secure credential management unavailable";
-    if (pending_) return "Enrollment already pending; cancel or wait for expiry";
+    if (pending_ || provision_) return "Enrollment already pending; cancel or wait for expiry";
     if (c.persistent && !vaultUnlocked_) return "Unlock or create encrypted vault first";
     if (!registry_.canStage(c)) return "Invalid, duplicate key or registry full";
     pending_ = c;
@@ -183,9 +191,50 @@ const char* Manager::stage(const Credential& c) {
     return nullptr;
 }
 
+const char* Manager::startProvision(std::string_view label) {
+    std::scoped_lock lock(mutex_);
+    expireLocked(esp_timer_get_time());
+    if (!storageReady_ || !rngReady_ || !vaultUnlocked_ || reviewRequired_ || pending_ || provision_)
+        return "Unlock and review vault; cancel existing enrollment first";
+    if (!validLabel(label) || registry_.entries().size() >= kMaxCards)
+        return "Invalid card name or no unused slot (16 records)";
+    provision_.emplace();
+    auto& p = *provision_;
+    if (mbedtls_ctr_drbg_random(&drbg_, p.id.data(), p.id.size()) != 0 || !validKey(p.id)) {
+        provision_.reset(); rngReady_ = mqttEnabled_ = false;
+        return "Secure RNG unavailable";
+    }
+    std::copy(label.begin(),label.end(),p.card.label.begin());
+    p.card.aid=kProvisionAid; p.card.keyNo=1; p.card.persistent=true;
+    deadline_=esp_timer_get_time()+kEnrollmentUs;
+    status_="Present a dedicated blank DESFire EV2/EV3 card (read-only inspection)";
+    return nullptr;
+}
+
+const char* Manager::confirmProvision(const CardUid& uid, const AesKey& id, const ProvisionKeys& keys) {
+    std::scoped_lock lock(mutex_);
+    expireLocked(esp_timer_get_time());
+    if (!provision_ || provision_->phase!=2 || provision_->id!=id || provision_->card.uid!=uid ||
+        !storageReady_ || !rngReady_ || !vaultUnlocked_ || reviewRequired_ || registry_.find(uid) || !keys.valid())
+        return "Inspection expired, mismatched card/session, or invalid keys";
+    auto& p = *provision_;
+    p.card.key=keys.access;
+    if (!registry_.canStage(p.card)) {wipe(p.card.key.data(),p.card.key.size());return "Duplicate access key or registry full";}
+    for (const auto& entry : registry_.entries()) {
+        if (!entry.revoked && (entry.key==keys.admin || entry.key==keys.picc)) {
+            wipe(p.card.key.data(),p.card.key.size());return "Key reuse is not allowed";
+        }
+    }
+    p.keys=keys;p.phase=3;
+    deadline_=esp_timer_get_time()+kEnrollmentUs;
+    status_="Armed for ONE write attempt: present the SAME card and keep it still";
+    return nullptr;
+}
+
 void Manager::cancel() {
     std::scoped_lock lock(mutex_);
-    if (pending_) {
+    if (pending_ || provision_) {
+        provision_.reset();
         pending_.reset();
         deadline_ = 0;
         status_ = "Enrollment cancelled";
@@ -260,7 +309,7 @@ const char* Manager::unlockVault(const VaultKey& key) {
 
 const char* Manager::autoUnlockVault(const VaultKey& key) {
     std::scoped_lock lock(mutex_);
-    if (autoPaused_ || reviewRequired_ || pending_ || !rngReady_ || !eventSink_)
+    if (autoPaused_ || reviewRequired_ || pending_ || provision_ || !rngReady_ || !eventSink_)
         return "Automatic recovery paused or unavailable";
     if (!vaultUnlocked_) {
         if (const char* error = unlockVaultLocked(key)) return error;
@@ -296,6 +345,7 @@ const char* Manager::unlockVaultLocked(const VaultKey& key) {
 }
 
 void Manager::lockVaultLocked() {
+    provision_.reset();
     pending_.reset();
     deadline_ = 0;
     mqttEnabled_ = false;
@@ -378,6 +428,7 @@ const char* Manager::revoke(const CardUid& uid) {
     if (!storageReady_) return "Credential storage unavailable";
     // Do not allow another pending enrollment to turn a just-revoked card
     // into an active credential without deliberately starting a new session.
+    provision_.reset();
     pending_.reset();
     deadline_ = 0;
     const auto result = registry_.revoke(uid, [this](const Registry& next) { return save(next); });
@@ -386,9 +437,45 @@ const char* Manager::revoke(const CardUid& uid) {
 }
 
 bool Manager::handle(INfcReader& reader, const std::vector<uint8_t>& bytes,
-                     uint8_t sak, bool candidate) {
+                     uint8_t sak, bool candidate, bool nativeCandidate) {
     std::scoped_lock lock(mutex_);
     expireLocked(esp_timer_get_time());
+    // HomeKey is processed before this method. While the native enrollment
+    // is active, consume ISO-DEP scans, never emit access or generic UID events.
+    if (provision_ && ((sak & 0x20) || bytes.size()==CardUid{}.size())) {
+        auto& p=*provision_;
+        if (p.phase==2) return true; // waiting for explicit confirmation, no writes
+        CardUid uid{};
+        if (!nativeCandidate || !candidate || !(sak & 0x20) || bytes.size()!=uid.size()) {
+            provision_.reset(); deadline_=0; status_="Not a supported stable-UID card; no writes";return true;
+        }
+        std::copy(bytes.begin(),bytes.end(),uid.begin());
+        if (!validUid(uid) || registry_.find(uid) || (p.phase==3 && p.card.uid!=uid)) {
+            provision_.reset(); deadline_=0; status_="Wrong or registered card; no writes";return true;
+        }
+        MbedtlsAuthCrypto crypto(drbg_);
+        if (p.phase==1) {
+            const auto result=inspectBlankCard(reader,crypto);
+            if(result==ProvisionResult::Ready) {
+                p.card.uid=uid;p.phase=2;deadline_=esp_timer_get_time()+180LL*1000000;
+                status_="Blank factory card inspected. Remove it; save recovery keys and confirm.";
+            } else {
+                provision_.reset(); deadline_=0;status_=provisionResult(result);
+                if(result==ProvisionResult::CryptoFailed)rngReady_=mqttEnabled_=false;
+            }
+            return true;
+        }
+        const auto result=personalizeBlankCard(reader,crypto,crypto,p.keys);
+        if(result==ProvisionResult::Ready) {
+            const auto stored=registry_.addVerified(p.card,[this](const Registry& next){return save(next);});
+            status_=stored==RegistryResult::Ok ? "Card personalized, authenticated and registered; no access event" :
+                "Card personalized but registry save failed; retain recovery file";
+        } else {
+            status_=provisionResult(result);
+            if(result==ProvisionResult::CryptoFailed)rngReady_=mqttEnabled_=false;
+        }
+        provision_.reset();deadline_=0;return true;
+    }
     // A locked/corrupt vault hides its UID selectors. Consume all ISO-DEP
     // and all seven-byte tags after the HomeKey path, rather than exposing
     // a secure card as a legacy UID event. Ordinary four-byte tags still work.
@@ -404,7 +491,7 @@ bool Manager::handle(INfcReader& reader, const std::vector<uint8_t>& bytes,
             status_ = "Enrollment failed: stable seven-byte UID required";
             return true;
         }
-        return false;
+        return candidate; // recognized DESFire never becomes a UID-only event
     }
     std::copy(bytes.begin(), bytes.end(), uid.begin());
     const Credential* known = registry_.find(uid);
@@ -412,7 +499,7 @@ bool Manager::handle(INfcReader& reader, const std::vector<uint8_t>& bytes,
     // Known UID selectors are always consumed, even when their ISO-DEP
     // bit or diagnostic response is false. No fallback to generic UID.
     const bool enrollment = pending_ && (sak & 0x20) && (!known || known->revoked);
-    if (!known && !enrollment) return false;
+    if (!known && !enrollment) return candidate; // unknown DESFire never enters legacy UID allowlist
     // Never emit an access event while a provisioning window is active.
     if (pending_ && known && !known->revoked) return true;
     if (enrollment) {

@@ -1,4 +1,13 @@
-# External NFC credentials — 0.9.5-desfire-dev.1
+# External NFC credentials — 0.9.6-desfire-dev.1
+
+## 0.9.6: native card personalization (experimental, bench only)
+
+The PN532 can now inspect and prepare a dedicated blank DESFire EV2/EV3 from
+`/desfire-admin` without a second reader. See [native preparation](desfire-native-provisioning.md)
+for supported cards, private recovery, limits, and hardware test plan. The 0.9.5
+automatic Home Assistant vault recovery is unchanged: no manual step at reboot.
+Known and recognized DESFire cards never fall back to a generic UID-only event;
+ordinary non-DESFire tags and genuine HomeKey follow their existing paths.
 
 ## 0.9.5: encrypted vault, unattended recovery and blank-card preparation
 
@@ -74,15 +83,15 @@ not an unlock command for the physical door.
   four-byte tag flow and genuine HomeKey remain separate. Never allowlist
   a secure DESFire UID on a generic UID-only automation.
 
-### Prepare a new card
+### Prepare a new card (0.9.5 external-reader fallback)
 
 See [DESFire card preparation](desfire-provisioning.md) for the separate
 libfreefare utility. It supports inspecting a recognized card and preparing a
 dedicated empty, factory-key card with random independent PICC administrator,
 application administrator and access credentials. It does not format or
 delete existing applications. A private recovery journal is written before
-any mutation. The access reader continues to use only verification; it never
-executes card personalization writes. Actual EV3 + reader compatibility,
+any mutation. In 0.9.5 the access reader only verified prepared cards; native
+preparation was added in 0.9.6. Actual EV3 + reader compatibility,
 interrupted-write recovery, and EV2First authentication require physical
 tests before deployment.
 
@@ -129,7 +138,7 @@ tests before deployment.
   access policy. The bundled `desfire-ha-observer.yaml` is **observation only**;
   it cannot open the door. Do not enable door opening until real card and
   TLS/reconnect tests pass.
-- The current milestone still does not write blank cards. Preparing them
+- This prior milestone did not write blank cards. Preparing them
   securely requires a separately reviewed application/key personalization
   mechanism, positive and negative hardware tests and a recovery plan.
   Do not test irreversible key changes on deployed cards.
@@ -316,6 +325,7 @@ not erase the working reader. Validate with the original PN532 and W5500 wiring.
 - 0.9.4: separate authenticated NFC result topic, non-retained events, broker
   ACLs/TLS and HA observation implemented; physical integration remains to be tested.
 - 0.9.5: encrypted vault, authenticated HA automatic recovery, encrypted backup, controlled migration and separate blank-card utility implemented; physical provisioning and end-to-end testing remain open.
+- 0.9.6: experimental native PN532 blank-card personalization, separate inspection and confirmation, private recovery file, AES verification, encrypted registry commit; host tests implemented. Physical tests are mandatory.
 - 1.0.0: stable only after verification.
 
 No irreversible eFuse or flash encryption changes are made in this milestone.

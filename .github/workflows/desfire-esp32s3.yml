@@ -47,15 +47,20 @@ jobs:
           c++ -std=c++17 -Wall -Wextra -Werror -I main/include \
             main/DesfireRegistry.cpp tests/desfire_registry_test.cpp -o /tmp/desfire_registry_test
           /tmp/desfire_registry_test
+          c++ -std=c++17 -Wall -Wextra -Werror -I main/include \
+            main/DesfireProvision.cpp main/DesfireFactoryDes.cpp main/DesfireAuth.cpp main/DesfireRegistry.cpp \
+            tests/desfire_provision_test.cpp -lcrypto -o /tmp/desfire_provision_test
+          /tmp/desfire_provision_test
           c++ -std=c++17 -Wall -Wextra -Werror -DCONFIG_IDF_TARGET_ESP32S3=1 \
             -I tests/desfire_platform_stubs -I main/include \
-            main/DesfireAuth.cpp main/DesfireRegistry.cpp main/DesfireVault.cpp main/DesfireManager.cpp \
+            main/DesfireAuth.cpp main/DesfireProvision.cpp main/DesfireFactoryDes.cpp main/DesfireRegistry.cpp main/DesfireVault.cpp main/DesfireManager.cpp \
             tests/desfire_vault_crypto_openssl.cpp \
             tests/desfire_manager_test.cpp -lcrypto -o /tmp/desfire_manager_test
           /tmp/desfire_manager_test
           /tmp/desfire_manager_test boot
           /tmp/desfire_manager_test legacy
           /tmp/desfire_manager_test review
+          /tmp/desfire_manager_test provision
           cc -std=c11 -Wall -Wextra -Werror tools/desfire-provision.c -o /tmp/desfire-provision $(pkg-config --cflags --libs libfreefare libnfc openssl)
           /tmp/desfire-provision || test "$?" -eq 2
           /usr/bin/python3 tests/desfire_ha_recovery_test.py
@@ -133,8 +138,8 @@ jobs:
           set -euo pipefail
           grep -qx 'CONFIG_IDF_TARGET="esp32s3"' sdkconfig
           grep -qx 'CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y' sdkconfig
-          if grep -Eq '^CONFIG_(SECURE_FLASH_ENC_ENABLED|SECURE_BOOT|SECURE_BOOT_V2_ENABLED)=y$' sdkconfig; then
-            echo "::error::Unexpected secure boot or flash encryption setting"
+          if grep -Eq '^CONFIG_(SECURE_FLASH_ENC_ENABLED|SECURE_BOOT|SECURE_BOOT_V2_ENABLED|MBEDTLS_DES_C)=y$' sdkconfig; then
+            echo "::error::Unexpected secure boot, flash encryption, or global mbedTLS DES setting"
             exit 1
           fi
           test -s build/HomeKey-ESP32.bin

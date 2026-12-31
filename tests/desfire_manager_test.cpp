@@ -4,6 +4,7 @@
 #include "NfcReader.hpp"
 #include "bootloader_random.h"
 #include "esp_timer.h"
+#include "desfire_provision_fixture.hpp"
 #include <openssl/evp.h>
 #include <algorithm>
 #include <cassert>
@@ -34,8 +35,8 @@ static bool aes(const AesKey& key, bool encrypt, const uint8_t* input,
 }
 
 bool MbedtlsAuthCrypto::random(uint8_t* output, std::size_t length) {
-    assert(drbg_.seeded && length == rndA.size());
-    std::copy(rndA.begin(), rndA.end(), output);
+    assert(drbg_.seeded && (length == 8 || length == rndA.size()));
+    std::copy_n(rndA.begin(),length,output);
     return true;
 }
 bool MbedtlsAuthCrypto::cbc(const AesKey& key, bool encrypt, const uint8_t* input,
@@ -43,6 +44,12 @@ bool MbedtlsAuthCrypto::cbc(const AesKey& key, bool encrypt, const uint8_t* inpu
     return aes(key, encrypt, input, length, output);
 }
 
+bool MbedtlsAuthCrypto::block(bool aesMode, const AesKey& key, bool encrypt,
+                               const uint8_t* in, uint8_t* out) {
+    if(!aesMode)factoryDesBlock(key.data(),encrypt,in,out);
+    else cryptBlock(true,key,encrypt,in,out);
+    return true;
+}
 struct Reader : INfcReader {
     Credential card;
     unsigned calls = 0;
@@ -98,6 +105,46 @@ Bytes bytes(const Credential& c) { return Bytes(c.uid.begin(),c.uid.end()); }
 
 int main(int argc, char** argv) {
     auto& manager = Manager::instance();
+    if (argc>1 && std::string(argv[1])=="provision") {
+        manager.begin();
+        VaultKey vault{};for(size_t i=0;i<vault.size();++i)vault[i]=uint8_t(i+1);
+        assert(manager.startProvision("Owned card")!=nullptr);
+        assert(manager.createVault(vault,false)==nullptr);
+        unsigned events=0;manager.setEventSink([&](const AccessEvent&){++events;return true;});
+        assert(manager.autoUnlockVault(vault)==nullptr);
+        ProvisionKeys keys;for(size_t i=0;i<16;++i){keys.picc[i]=uint8_t(i+1);keys.admin[i]=uint8_t(i+41);keys.access[i]=uint8_t(i+81);}
+        const CardUid uid{4,1,2,3,4,5,6};auto other=uid;other[6]=7;
+        Card card(keys);auto scan=[&](Card& c,const CardUid& u){return manager.handle(c,Bytes(u.begin(),u.end()),0x20,true,true);};
+        assert(manager.startProvision("Owned card")==nullptr);
+        assert(manager.snapshot().provisionPhase==1 && manager.snapshot().pendingSeconds==60);
+        assert(manager.autoUnlockVault(vault)!=nullptr && manager.stage(makeCard(9))!=nullptr);
+        assert(scan(card,uid)&&card.writes==0 && manager.snapshot().provisionPhase==2);
+        const auto inspected=manager.snapshot();
+        assert(inspected.provisionUid==uid && inspected.provisionLabel=="Owned card" && inspected.pendingSeconds==180);
+        const unsigned readCalls=card.calls;assert(scan(card,uid)&&card.calls==readCalls); // no confirm, no write
+        assert(manager.confirmProvision(other,inspected.provisionId,keys)!=nullptr);
+        auto mismatch=inspected.provisionId;mismatch[0]^=1;
+        assert(manager.confirmProvision(uid,mismatch,keys)!=nullptr);
+        assert(manager.confirmProvision(uid,inspected.provisionId,keys)==nullptr);
+        assert(manager.snapshot().provisionPhase==3);
+        Card wrong(keys);assert(scan(wrong,other)&&wrong.calls==0&&!manager.snapshot().pendingSeconds);
+        assert(manager.startProvision("Owned card")==nullptr && scan(card,uid));
+        assert(manager.confirmProvision(uid,manager.snapshot().provisionId,keys)==nullptr);
+        manager.cancel();assert(!manager.snapshot().provisionPhase&&card.writes==0);
+        assert(manager.startProvision("Owned card")==nullptr&&scan(card,uid));
+        testClockUs+=181LL*1000000;manager.expire();assert(!manager.snapshot().provisionPhase&&card.writes==0);
+        assert(manager.startProvision("Owned card")==nullptr&&scan(card,uid));
+        assert(manager.confirmProvision(uid,manager.snapshot().provisionId,keys)==nullptr);
+        assert(scan(card,uid)&&card.writes==5 && events==0 && manager.snapshot().cards.size()==1);
+        Registry durable;assert(openVault(manager.backupVault(),vault,durable)&&durable.find(uid)&&durable.find(uid)->key==keys.access);
+        assert(scan(card,uid)&&events==1);
+        assert(manager.startProvision("Already registered")==nullptr&&scan(card,uid)&&card.writes==5&&!manager.snapshot().pendingSeconds);
+        Card interrupted(keys);assert(manager.startProvision("Another card")==nullptr&&scan(interrupted,other));
+        assert(manager.confirmProvision(other,manager.snapshot().provisionId,keys)!=nullptr); // no duplicate access key
+        manager.lockVault(); assert(!manager.snapshot().provisionPhase);
+        std::cout<<"Native enrollment state machine, wrong UID/session, cancel, expiry, no access until registered and encrypted commit passed\n";
+        return 0;
+    }
     if (argc>1) {
         VaultKey key{};for(size_t i=0;i<key.size();++i)key[i]=uint8_t(i+1);
         VaultNonce nonce{};nonce[0]=1;
@@ -149,12 +196,12 @@ int main(int argc, char** argv) {
     assert(!clockReady(0) && clockReady(1704067200LL));
     const auto c1=makeCard(1);
     Reader r1(c1);
-    assert(!manager.handle(r1,bytes(c1),0x20,true) && !r1.calls);
+    assert(manager.handle(r1,bytes(c1),0x20,true) && !r1.calls);
     assert(manager.stage(c1)==nullptr && manager.snapshot().pendingSeconds==60);
     assert(manager.stage(c1)!=nullptr);
     testClockUs=61LL*1000000;
     manager.expire();
-    assert(manager.snapshot().pendingSeconds==0 && !manager.handle(r1,bytes(c1),0x20,true));
+    assert(manager.snapshot().pendingSeconds==0 && manager.handle(r1,bytes(c1),0x20,true));
     assert(manager.stage(c1)==nullptr);
     assert(manager.handle(r1,Bytes({4,1,2,3}),0x20,true) && !r1.calls);
     assert(manager.snapshot().cards.empty() && !manager.snapshot().pendingSeconds);
@@ -240,7 +287,7 @@ int main(int argc, char** argv) {
     Reader r3(c3);
     assert(manager.stage(c3)==nullptr);
     manager.cancel();
-    assert(!manager.snapshot().pendingSeconds && !manager.handle(r3,bytes(c3),0x20,true));
+    assert(!manager.snapshot().pendingSeconds && manager.handle(r3,bytes(c3),0x20,true));
     assert(manager.stage(c3)==nullptr);
     testNvsFail=true;
     assert(manager.handle(r3,bytes(c3),0x20,true));

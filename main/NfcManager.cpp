@@ -357,10 +357,14 @@ void NfcManager::handleTagPresence(const std::vector<uint8_t>& uid, const std::a
         ESP_LOGD(TAG, "Passive target UID: %s (%zu)", fmt::format("{:02X}", fmt::join(uid, "")).c_str(), uid.size());
         // A probe is only a candidate selector, not authentication.
         bool desfireCandidate = false;
+        bool nativeCandidate = false;
         if (m_nfcReaderType == ReaderType::PN532 && (sak & 0x20)) {
             const auto probe = desfire::probeVersion(*m_reader, sak);
             if (probe.status == desfire::ProbeStatus::Candidate) {
                 desfireCandidate = true;
+                // Limit card writes to native EV2 / EV3 hardware profiles.
+                // GetVersion is only a diagnostic; blank/auth checks follow.
+                nativeCandidate = probe.hardware[3] == 0x12 || probe.hardware[3] == 0x22 || probe.hardware[3] == 0x33;
                 ESP_LOGI(TAG,
                          "DESFire candidate (UNVERIFIED): HW %02X.%02X, SW %02X.%02X, storage code %02X",
                          static_cast<unsigned>(probe.hardware[3]),
@@ -377,7 +381,7 @@ void NfcManager::handleTagPresence(const std::vector<uint8_t>& uid, const std::a
         // selectors and enrollment attempts never fall through to legacy UID
         // events. Apple HomeKey and all other ordinary tags remain unchanged.
         const bool consumed = m_nfcReaderType == ReaderType::PN532 &&
-            desfire::Manager::instance().handle(*m_reader, uid, sak, desfireCandidate);
+            desfire::Manager::instance().handle(*m_reader, uid, sak, desfireCandidate, nativeCandidate);
         if (!consumed) handleGenericTag(uid, atqa, sak);
     }
 
