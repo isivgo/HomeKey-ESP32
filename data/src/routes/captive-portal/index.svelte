@@ -3,6 +3,7 @@
 	import { saveCaptivePortalConfig, rebootDevice, scanWiFi } from '$lib/services/api';
 	import type { CaptivePortalConfig, WiFiNetwork, EthConfig, NfcGpioPinsPreset } from '$lib/types/api';
 	import HardwareConfig from '$lib/components/HardwareConfig.svelte';
+	import EthernetIpConfig from '$lib/components/EthernetIpConfig.svelte';
     import { diff } from '$lib/utils/objDiff';
 
 	const colorOptions = [
@@ -28,6 +29,12 @@
 		ethSpiBus: 1,
 		ethRmiiConfig: [0, -1, -1, -1, 0],
 		ethSpiConfig: [20, -1, -1, -1, -1, -1, -1],
+		ethStaticIpEnabled: false,
+		ethStaticIp: '',
+		ethStaticSubnet: '255.255.255.0',
+		ethStaticGateway: '',
+		ethStaticDns1: '',
+		ethStaticDns2: '',
     overrideStrappingRestriction: false,
     nfcFastPollingEnabled: false,
     accessPointPassword: ""
@@ -458,6 +465,16 @@
               bind:nfcFastPollingEnabled={config.nfcFastPollingEnabled}
               bind:overrideStrappingRestriction={config.overrideStrappingRestriction}
 						/>
+						{#if config.ethernetEnabled}
+								<EthernetIpConfig
+									bind:staticEnabled={config.ethStaticIpEnabled}
+									bind:ip={config.ethStaticIp}
+									bind:subnet={config.ethStaticSubnet}
+									bind:gateway={config.ethStaticGateway}
+									bind:dns1={config.ethStaticDns1}
+									bind:dns2={config.ethStaticDns2}
+								/>
+							{/if}
 					</div>
 				{/if}
 

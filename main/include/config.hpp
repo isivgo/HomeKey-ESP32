@@ -207,6 +207,13 @@ namespace espConfig
     uint8_t ethSpiBus = ETH_SPI_BUS;
     std::array<uint8_t, 5> ethRmiiConfig = {ETH_RMII_CONF_PHY_ADDR, ETH_RMII_CONF_MDC_PIN, ETH_RMII_CONF_MDIO_PIN, ETH_RMII_CONF_POWER_PIN, ETH_RMII_CONF_RMII_CLOCK_MODE};
     std::array<uint8_t, 7> ethSpiConfig = {ETH_SPI_CONF_SPI_FREQ_MHZ, ETH_SPI_CONF_PIN_CS, ETH_SPI_CONF_PIN_IRQ, ETH_SPI_CONF_PIN_RST, ETH_SPI_CONF_PIN_SCK, ETH_SPI_CONF_PIN_MISO, ETH_SPI_CONF_PIN_MOSI};
+    // Ethernet IPv4 settings. Existing installations remain on DHCP.
+    bool ethStaticIpEnabled = false;
+    std::string ethStaticIp;
+    std::string ethStaticSubnet = "255.255.255.0";
+    std::string ethStaticGateway;
+    std::string ethStaticDns1;
+    std::string ethStaticDns2;
     bool overrideStrappingRestriction = false;
     std::string accessPointPassword = AP_PASSWORD;
     bool keypadEnabled = KEYPAD_ENABLED;

@@ -9,6 +9,7 @@
 #include "app_event_loop.hpp"
 #include "app_events.hpp"
 #include "EthernetDriver.hpp"
+#include "EthernetAddressConfig.hpp"
 #include "fmt/ranges.h"
 #include "WebServerManager.hpp"
 #include "ConfigManager.hpp"
@@ -1289,6 +1290,37 @@ bool WebServerManager::validateRequest(httpd_req_t *req, cJSON *currentData, cJS
     it = it->next;
   }
   
+  // Validate the merged Ethernet settings (the web UI sends only changes).
+  // Other configuration schemas do not contain this key.
+  if (cJSON_GetObjectItem(currentData, "ethStaticIpEnabled")) {
+    const auto effective = [&](const char* key) {
+      cJSON* item = cJSON_GetObjectItem(obj, key);
+      return item ? item : cJSON_GetObjectItem(currentData, key);
+    };
+    const auto stringValue = [&](const char* key) -> std::string_view {
+      const char* value = cJSON_GetStringValue(effective(key));
+      return value ? std::string_view(value) : std::string_view{};
+    };
+    const char* addressKeys[] = {"ethStaticIp", "ethStaticSubnet", "ethStaticGateway",
+                                "ethStaticDns1", "ethStaticDns2"};
+    for (const char* key : addressKeys) {
+      if (stringValue(key).size() > 15) {
+        sendJsonError(req, std::string("Invalid IPv4 field: ") + key);
+        return false;
+      }
+    }
+    if (cJSON_IsTrue(effective("ethernetEnabled")) &&
+        cJSON_IsTrue(effective("ethStaticIpEnabled"))) {
+      ethernet_ipv4::Addresses addresses;
+      if (const char* error = ethernet_ipv4::validate(
+              stringValue("ethStaticIp"), stringValue("ethStaticSubnet"),
+              stringValue("ethStaticGateway"), stringValue("ethStaticDns1"),
+              stringValue("ethStaticDns2"), addresses)) {
+        sendJsonError(req, error);
+        return false;
+      }
+    }
+  }
   return true;
 }
 
@@ -1450,6 +1482,12 @@ esp_err_t WebServerManager::handleGetCaptivePortalConfig(httpd_req_t *req) {
     }
   });
 
+  config.addBool("ethStaticIpEnabled", miscConfig.ethStaticIpEnabled);
+  config.addString("ethStaticIp", miscConfig.ethStaticIp.c_str());
+  config.addString("ethStaticSubnet", miscConfig.ethStaticSubnet.c_str());
+  config.addString("ethStaticGateway", miscConfig.ethStaticGateway.c_str());
+  config.addString("ethStaticDns1", miscConfig.ethStaticDns1.c_str());
+  config.addString("ethStaticDns2", miscConfig.ethStaticDns2.c_str());
   config.addBool("overrideStrappingRestriction", miscConfig.overrideStrappingRestriction);
   config.addBool("nfcFastPollingEnabled", miscConfig.nfcFastPollingEnabled);
 

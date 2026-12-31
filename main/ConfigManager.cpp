@@ -95,7 +95,7 @@ const ConfigManager::ConfigField ConfigManager::kConfigFields[ConfigManager::kFi
   F("https", https_certs_t, serverCert, Str),
   F("https", https_certs_t, privateKey, Str),
   F("https", https_certs_t, caCert, Str),
-  // --- misc (39) ---
+  // --- misc (45) ---
   F("misc", misc_config_t, deviceName, Str),
   F("misc", misc_config_t, otaPasswd, Str),
   F("misc", misc_config_t, hk_key_color, U8),
@@ -123,6 +123,12 @@ const ConfigManager::ConfigField ConfigManager::kConfigFields[ConfigManager::kFi
   F("misc", misc_config_t, ethSpiBus, U8),
   F("misc", misc_config_t, ethRmiiConfig, Arr5),
   F("misc", misc_config_t, ethSpiConfig, Arr7),
+  F("misc", misc_config_t, ethStaticIpEnabled, Bool),
+  F("misc", misc_config_t, ethStaticIp, Str),
+  F("misc", misc_config_t, ethStaticSubnet, Str),
+  F("misc", misc_config_t, ethStaticGateway, Str),
+  F("misc", misc_config_t, ethStaticDns1, Str),
+  F("misc", misc_config_t, ethStaticDns2, Str),
   F("misc", misc_config_t, overrideStrappingRestriction, Bool),
   F("misc", misc_config_t, accessPointPassword, Str),
   F("misc", misc_config_t, keypadEnabled, Bool),
@@ -766,7 +772,7 @@ template <typename ConfigType>
  * @return std::vector<uint8_t> Byte vector containing the MessagePack-encoded configuration.
  */
 std::vector<uint8_t> ConfigManager::serialize() {
-  static constexpr size_t kSerializeBufSize = 2048;
+  static constexpr size_t kSerializeBufSize = 2304;
   uint8_t serialize_buf[kSerializeBufSize];
 
   FixedSbuffer state;

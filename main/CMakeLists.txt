@@ -1,11 +1,11 @@
 idf_component_register(SRCS "main.cpp" "app_events.cpp" "app_event_loop.cpp" "ConfigManager.cpp" "ReaderDataManager.cpp"
                     "HardwareManager.cpp" "HomeKitLock.cpp" "LockManager.cpp"
-                    "MqttManager.cpp" "HKServices.cpp" "NfcManager.cpp" "DesfireProbe.cpp" "Pn532Reader.cpp" "Pn7160Reader.cpp" "St25r3916Reader.cpp" "WebServerManager.cpp" "WebSocketLogSinker.cpp"
+                    "MqttManager.cpp" "HKServices.cpp" "NfcManager.cpp" "DesfireProbe.cpp" "DesfireAuth.cpp" "DesfireAuthMbedtls.cpp" "Pn532Reader.cpp" "Pn7160Reader.cpp" "St25r3916Reader.cpp" "WebServerManager.cpp" "WebSocketLogSinker.cpp"
                     "ConsoleLogSinker.cpp" "GPIOAllocator.cpp" "EthernetDriver.cpp" "KeypadManager.cpp" "AccessCodeManager.cpp"
                     "NvsSecEarlyInit.cpp"
                     INCLUDE_DIRS "include"
                     PRIV_REQUIRES HomeSpan pn532_hal pn7160 DigitalDoorKey esp_https_server mqtt libsodium
-                    msgpack-c json loggable loggable_espidf esp_wifi dns_server esp_driver_gpio nvs_sec_provider)
+                    msgpack-c json loggable loggable_espidf esp_wifi dns_server esp_driver_gpio nvs_sec_provider mbedtls)
 
 if(CONFIG_NVS_SEC_KEY_PROTECT_USING_FLASH_ENC)
     target_link_libraries(${COMPONENT_LIB} PRIVATE "-u nvs_sec_early_init")

@@ -14,6 +14,7 @@
 	} from "$lib/types/api";
 	import { diff } from "$lib/utils/objDiff";
 	import HardwareConfig from "$lib/components/HardwareConfig.svelte";
+	import EthernetIpConfig from "$lib/components/EthernetIpConfig.svelte";
 	import CertManager from "$lib/components/CertManager.svelte";
 	import PairingQR from "$lib/components/PairingQR.svelte";
 
@@ -64,6 +65,11 @@
             delete payload.nfcVenPin;
           }
 
+          if (Object.keys(payload).some((key) => key.startsWith("ethStatic"))) {
+            const destination = current.ethStaticIpEnabled && current.ethernetEnabled
+              ? current.ethStaticIp : "an address assigned by DHCP";
+            if (!confirm("The device will reboot. Reconnect using " + destination + ". Apply Ethernet IPv4 settings?")) return;
+          }
           const result = await saveConfig("misc", payload);
           if (result.success) {
               // Update both states with decoupled snapshots from the server response
@@ -73,7 +79,7 @@
       } catch (e) {
           const message = e instanceof Error ? e.message : String(e);
           error = message;
-          alert(`Error saving config: {message}`);
+          alert(`Error saving config: ${message}`);
       }
   };
 
@@ -484,6 +490,17 @@
 								bind:nfcFastPollingEnabled={miscConfig.nfcFastPollingEnabled}
                 bind:overrideStrappingRestriction={miscConfig.overrideStrappingRestriction}
 							/>
+
+							{#if miscConfig.ethernetEnabled}
+								<EthernetIpConfig
+									bind:staticEnabled={miscConfig.ethStaticIpEnabled}
+									bind:ip={miscConfig.ethStaticIp}
+									bind:subnet={miscConfig.ethStaticSubnet}
+									bind:gateway={miscConfig.ethStaticGateway}
+									bind:dns1={miscConfig.ethStaticDns1}
+									bind:dns2={miscConfig.ethStaticDns2}
+								/>
+							{/if}
 
 							<!-- HomeSpan -->
 							<div class="py-2 px-3 bg-base-100 rounded-lg">

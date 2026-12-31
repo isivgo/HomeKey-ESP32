@@ -1,4 +1,5 @@
 #include "EthernetDriver.hpp"
+#include "EthernetAddressConfig.hpp"
 
 #include <string>
 #include <vector>
@@ -249,6 +250,33 @@ bool start(const espConfig::misc_config_t& config) {
     s_bringUpFailed = true;
     ESP_LOGE(TAG, "ETH.begin() failed.");
     return false;
+  }
+
+  if (config.ethStaticIpEnabled) {
+    ethernet_ipv4::Addresses addresses;
+    const char* error = ethernet_ipv4::validate(
+        config.ethStaticIp, config.ethStaticSubnet, config.ethStaticGateway,
+        config.ethStaticDns1, config.ethStaticDns2, addresses);
+    if (error) {
+      // Invalid persisted settings must not prevent network recovery.
+      ESP_LOGW(TAG, "Invalid stored static IPv4 configuration: %s Using DHCP.", error);
+    } else {
+      const auto toIp = [](uint32_t a) {
+        return IPAddress(uint8_t(a >> 24), uint8_t(a >> 16),
+                         uint8_t(a >> 8), uint8_t(a));
+      };
+      if (ETH.config(toIp(addresses.ip), toIp(addresses.gateway),
+                     toIp(addresses.subnet), toIp(addresses.dns1),
+                     toIp(addresses.dns2))) {
+        ESP_LOGI(TAG, "Static IPv4 configured: %s", config.ethStaticIp.c_str());
+      } else {
+        ESP_LOGW(TAG, "Static IPv4 configuration failed; restoring DHCP.");
+        if (!ETH.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0),
+                        IPAddress(0, 0, 0, 0))) {
+          ESP_LOGE(TAG, "Could not restore DHCP. Check network settings.");
+        }
+      }
+    }
   }
 
   s_started = true;

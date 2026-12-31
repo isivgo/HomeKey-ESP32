@@ -111,6 +111,12 @@ export interface CaptivePortalConfig {
   ethRmiiConfig: [number, number, number, number, number];
   /** SPI configuration [freq_mhz, pin_cs, pin_irq, pin_rst, pin_sck, pin_miso, pin_mosi] */
   ethSpiConfig: [number, number, number, number, number, number, number];
+  ethStaticIpEnabled: boolean;
+  ethStaticIp: string;
+  ethStaticSubnet: string;
+  ethStaticGateway: string;
+  ethStaticDns1: string;
+  ethStaticDns2: string;
   /** Override Strapping GPIO Pin restriction */
   overrideStrappingRestriction: boolean;
   /** Poll the NFC Module more aggressively for faster tag detection */
@@ -185,6 +191,12 @@ export interface MiscConfig {
   ethRmiiConfig: [number, number, number, number, number];
   /** SPI configuration [freq_mhz, pin_cs, pin_irq, pin_rst, pin_sck, pin_miso, pin_mosi] */
   ethSpiConfig: [number, number, number, number, number, number, number];
+  ethStaticIpEnabled: boolean;
+  ethStaticIp: string;
+  ethStaticSubnet: string;
+  ethStaticGateway: string;
+  ethStaticDns1: string;
+  ethStaticDns2: string;
   /** Override Strapping GPIO Pin restriction */
   overrideStrappingRestriction: boolean;
   /** Enable the matrix keypad and the HomeKit Access Code service */

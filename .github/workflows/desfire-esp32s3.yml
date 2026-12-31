@@ -34,6 +34,17 @@ jobs:
             main/DesfireProbe.cpp tests/desfire_probe_test.cpp -o /tmp/desfire_probe_test
           /tmp/desfire_probe_test
 
+      - name: Test Ethernet IPv4 and DESFire mutual authentication
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev
+          c++ -std=c++17 -Wall -Wextra -Werror -I main/include \
+            tests/ethernet_ipv4_test.cpp -o /tmp/ethernet_ipv4_test
+          /tmp/ethernet_ipv4_test
+          c++ -std=c++17 -Wall -Wextra -Werror -I main/include \
+            main/DesfireAuth.cpp tests/desfire_auth_test.cpp -lcrypto -o /tmp/desfire_auth_test
+          /tmp/desfire_auth_test
+
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -106,9 +117,9 @@ jobs:
           mkdir -p firmware
           cp build/HomeKey-ESP32.bin firmware/esp32s3.firmware.ota.bin
           cp build/merged-binary.bin firmware/esp32s3.firmware.factory.bin
-          if test -s build/spiffs.bin; then
-            cp build/spiffs.bin firmware/littlefs.bin
-          fi
+          # The static IPv4 settings require the matching web UI partition.
+          test -s build/spiffs.bin
+          cp build/spiffs.bin firmware/littlefs.bin
           {
             echo "commit=$(git rev-parse HEAD)"
             echo "target=esp32s3"
