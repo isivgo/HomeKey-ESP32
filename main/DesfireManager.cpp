@@ -8,6 +8,7 @@
 #include "esp_wifi.h"
 #include "bootloader_random.h"
 #include <algorithm>
+#include <utility>
 
 namespace desfire {
 namespace {
@@ -55,7 +56,7 @@ bool Manager::initRng() {
     wifi_mode_t mode = WIFI_MODE_NULL;
     if (esp_wifi_get_mode(&mode) != ESP_ERR_WIFI_NOT_INIT) return false;
     mbedtls_ctr_drbg_init(&drbg_);
-    const unsigned char personalization[] = "HomeKey-ESP32 DESFire v0.9.3";
+    const unsigned char personalization[] = "HomeKey-ESP32 DESFire v0.9.4";
     bootloader_random_enable();
     seedWindow_ = true;
     const int result = mbedtls_ctr_drbg_seed(&drbg_, entropy, this,
@@ -92,7 +93,7 @@ void Manager::begin() {
     }
     status_ = !storageReady_ ? "Credential storage invalid; no authentication" :
               !rngReady_ ? "Secure RNG unavailable; no authentication" :
-              "Ready (test only; no unlock)";
+              "Ready (MQTT events disabled; no local unlock)";
     ESP_LOGI(kTag, "Registry: %s", status_);
 }
 
@@ -116,11 +117,37 @@ RegistryStatus Manager::snapshot() {
     RegistryStatus out;
     out.storageReady = storageReady_;
     out.rngReady = rngReady_;
+    out.mqttEnabled = mqttEnabled_;
     out.pendingSeconds = pending_ ? static_cast<unsigned>((deadline_ - now + 999999) / 1000000) : 0;
     out.status = status_;
     for (const auto& c : registry_.entries())
         out.cards.push_back({c.uid, std::string(c.name()), c.persistent, c.revoked});
     return out;
+}
+
+void Manager::setEventSink(EventSink sink) {
+    std::scoped_lock lock(mutex_);
+    eventSink_ = std::move(sink);
+}
+
+const char* Manager::setMqttEnabled(bool enabled) {
+    std::scoped_lock lock(mutex_);
+    if (enabled && (!storageReady_ || !rngReady_ || !eventSink_))
+        return "Secure authentication unavailable";
+    mqttEnabled_ = enabled;
+    return nullptr;
+}
+
+void Manager::reportAccess(const Credential& credential, AccessReason reason) {
+    if (!mqttEnabled_ || !eventSink_) return;
+    // Serialize revocation, disable and event submission with the card check.
+    // The sink drops events if the broker is disconnected or transport is unsafe.
+    const AccessEvent event{credential.uid, std::string(credential.name()), reason};
+    if (!eventSink_(event)) {
+        status_ = reason == AccessReason::Verified
+            ? "Card authenticated; MQTT event not sent"
+            : "Card rejected; MQTT event not sent";
+    }
 }
 
 const char* Manager::stage(const Credential& c) {
@@ -195,6 +222,8 @@ bool Manager::handle(INfcReader& reader, const std::vector<uint8_t>& bytes,
     // bit or diagnostic response is false. No fallback to generic UID.
     const bool enrollment = pending_ && (sak & 0x20) && (!known || known->revoked);
     if (!known && !enrollment) return false;
+    // Never emit an access event while a provisioning window is active.
+    if (pending_ && known && !known->revoked) return true;
     if (enrollment) {
         Credential c = *pending_;
         pending_.reset();  // one NFC attempt only
@@ -214,23 +243,24 @@ bool Manager::handle(INfcReader& reader, const std::vector<uint8_t>& bytes,
         }
         const auto stored = registry_.addVerified(c, [this](const Registry& next) { return save(next); });
         const char* error = report(stored);
-        status_ = error ? error : "Card verified and registered (test only)";
+        status_ = error ? error : "Card verified and registered (no access event)";
         ESP_LOGI(kTag, "%s", status_);
         return true;
     }
 
     if (!storageReady_ || !rngReady_ || known->revoked || !(sak & 0x20)) {
         status_ = known->revoked ? "Revoked card rejected" : "Card rejected";
+        reportAccess(*known, known->revoked ? AccessReason::Revoked :
+            (!storageReady_ || !rngReady_) ? AccessReason::Unavailable : AccessReason::InvalidTag);
         return true;
     }
     MbedtlsAuthCrypto crypto(drbg_);
     const auto result = authenticateEv2First(reader, crypto, known->aid, known->keyNo, known->key);
     if (result == AuthStatus::CryptoError) rngReady_ = false;
-    status_ = result == AuthStatus::Authenticated ? "Card authenticated (test only; no unlock)" :
-                                                  "Card authentication rejected";
+    const bool verified = result == AuthStatus::Authenticated;
+    status_ = verified ? "Card authenticated (no local unlock)" : "Card authentication rejected";
+    reportAccess(*known, verified ? AccessReason::Verified : AccessReason::Failed);
     ESP_LOGI(kTag, "%s", status_);
-    // No new authenticated or unlock event yet. Next milestone will add
-    // the dedicated authenticated MQTT channel after bench verification.
     return true;
 }
 

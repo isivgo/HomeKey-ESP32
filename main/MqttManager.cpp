@@ -11,6 +11,9 @@
 #include <string>
 #include <vector>
 #include <cstring>
+#include <ctime>
+#include "esp_timer.h"
+#include "esp_netif_sntp.h"
 
 const char* MqttManager::TAG = "MqttManager";
 
@@ -52,6 +55,9 @@ MqttManager::~MqttManager() {
  * then removes all EventBus subscriptions registered by this instance.
  */
 void MqttManager::end() {
+    std::scoped_lock lock(m_desfireMutex);
+    m_desfireVerifiedTransport = false;
+    m_isConnected = false;
     if (m_client) {
         ESP_LOGI(TAG, "Stopping MQTT client...");
         esp_mqtt_client_stop(m_client);
@@ -72,6 +78,11 @@ void MqttManager::end() {
  * @return true if the MQTT client was started successfully, false otherwise.
  */
 bool MqttManager::begin(std::string deviceID) {
+    std::scoped_lock lock(m_desfireMutex);
+    if (m_client) return true;
+    m_desfireVerifiedTransport = false;
+    m_desfireTopic.clear();
+    m_isConnected = false;
     if (m_mqttConfig.mqttBroker.empty() || m_mqttConfig.mqttBroker == "0.0.0.0") {
         ESP_LOGW(TAG, "MQTT broker host is not configured. MQTT client will not start.");
         return false;
@@ -144,6 +155,34 @@ bool MqttManager::begin(std::string deviceID) {
         mqtt_cfg.broker.address.transport = MQTT_TRANSPORT_OVER_TCP;
     }
     
+    // Snapshot the actually configured TLS transport, not settings that might
+    // be edited later in the web UI. No insecure or anonymous fallback.
+    m_desfireTopic = desfire::accessTopic(m_mqttConfig.mqttClientId);
+    // Never use an existing command or event channel for DESFire traffic.
+    if (m_desfireTopic == m_mqttConfig.hkTopic ||
+        m_desfireTopic == m_mqttConfig.lwtTopic ||
+        m_desfireTopic == m_mqttConfig.lockStateCmd ||
+        m_desfireTopic == m_mqttConfig.lockCStateCmd ||
+        m_desfireTopic == m_mqttConfig.lockTStateCmd ||
+        m_desfireTopic == m_mqttConfig.lockCustomStateCmd ||
+        m_desfireTopic == m_mqttConfig.btrLvlCmdTopic ||
+        m_desfireTopic == m_mqttConfig.lockStateTopic ||
+        m_desfireTopic == m_mqttConfig.lockCustomStateTopic ||
+        m_desfireTopic == m_mqttConfig.hkAltActionTopic)
+        m_desfireTopic.clear();
+    const bool verifiedTransport = desfire::secureTransport(
+        m_mqttConfig.useSSL, m_mqttConfig.allowInsecure, !m_mqttSslConfig.caCert.empty(),
+        !m_mqttConfig.mqttUsername.empty() && !m_mqttConfig.mqttPassword.empty(),
+        !m_mqttSslConfig.clientCert.empty() && !m_mqttSslConfig.clientKey.empty());
+    // Needed for TLS certificate dates and short-lived authentication events.
+    // Start time sync only for the verified MQTT mode and only if needed.
+    if (verifiedTransport && !desfire::clockReady(std::time(nullptr))) {
+        esp_sntp_config_t timeConfig = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+        const auto result = esp_netif_sntp_init(&timeConfig);
+        if (result != ESP_OK && result != ESP_ERR_INVALID_STATE)
+            ESP_LOGW(TAG, "SNTP init failed; DESFire events remain blocked until clock is set");
+    }
+
     mqtt_cfg.credentials.client_id = m_mqttConfig.mqttClientId.c_str();
     mqtt_cfg.credentials.username = m_mqttConfig.mqttUsername.c_str();
     mqtt_cfg.credentials.authentication.password = m_mqttConfig.mqttPassword.c_str();
@@ -171,6 +210,7 @@ bool MqttManager::begin(std::string deviceID) {
         return false;
     }
 
+    m_desfireVerifiedTransport = verifiedTransport;
     ESP_LOGI(TAG, "MQTT client started successfully%s", m_mqttConfig.useSSL ? " with SSL/TLS" : "");
     return true;
 }
@@ -689,7 +729,37 @@ void MqttManager::logSSLError(const char* operation, esp_err_t error) {
 }
 
 bool MqttManager::isConnected() const {
-    return m_isConnected;
+    return m_isConnected.load();
+}
+
+MqttManager::DesfireStatus MqttManager::desfireStatus() const {
+    std::scoped_lock lock(m_desfireMutex);
+    return {m_desfireTopic, m_desfireVerifiedTransport,
+            m_client != nullptr && m_isConnected.load(),
+            desfire::clockReady(std::time(nullptr))};
+}
+
+bool MqttManager::publishDesfireAccess(const desfire::AccessEvent& event) {
+    // Drop rather than queue during a reconnect, or when the client is stopping.
+    std::unique_lock lock(m_desfireMutex, std::try_to_lock);
+    if (!lock.owns_lock() || !m_client || !m_isConnected.load() ||
+        !m_desfireVerifiedTransport || m_desfireTopic.empty()) return false;
+    const auto now = std::time(nullptr);
+    if (!desfire::clockReady(now)) return false;
+    const auto payload = JsonBuilder::object()
+        .addNumber("schema", 1)
+        .addString("method", "desfire_ev2")
+        .addString("uid", fmt::format("{:02X}", fmt::join(event.uid, "")))
+        .addString("name", event.label)
+        .addString("readerId", deviceID)
+        .addBool("authenticated", event.authenticated())
+        .addString("reason", desfire::reasonName(event.reason))
+        .addNumber("issuedAt", static_cast<double>(now))
+        .addString("eventId", fmt::format("{}-{}", static_cast<int64_t>(now), esp_timer_get_time()))
+        .toStringUnformatted();
+    // QoS 0, retain=false, no outbox/retry for time-sensitive access events.
+    return esp_mqtt_client_publish(m_client, m_desfireTopic.c_str(), payload.c_str(),
+                                   payload.size(), 0, 0) >= 0;
 }
 
 void MqttManager::publishMqttStatus(bool connected, MqttErrorCode errorCode, const std::string& errorMessage) {

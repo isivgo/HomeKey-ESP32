@@ -5,7 +5,7 @@ idf_component_register(SRCS "main.cpp" "app_events.cpp" "app_event_loop.cpp" "Co
                     "NvsSecEarlyInit.cpp"
                     INCLUDE_DIRS "include"
                     PRIV_REQUIRES HomeSpan pn532_hal pn7160 DigitalDoorKey esp_https_server mqtt libsodium
-                    msgpack-c json loggable loggable_espidf esp_wifi dns_server esp_driver_gpio nvs_sec_provider mbedtls bootloader_support nvs_flash)
+                    msgpack-c json loggable loggable_espidf esp_wifi esp_netif dns_server esp_driver_gpio nvs_sec_provider mbedtls bootloader_support nvs_flash)
 
 if(CONFIG_NVS_SEC_KEY_PROTECT_USING_FLASH_ENC)
     target_link_libraries(${COMPONENT_LIB} PRIVATE "-u nvs_sec_early_init")

@@ -19,7 +19,7 @@ class Element {
 function setup(protocol){
   const elements=new Map([...header.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],new Element()]));
   const requests=[];
-  const data={storageReady:true,rngReady:true,supportedReader:true,pendingSeconds:0,status:'Ready',cards:[
+  const data={storageReady:true,rngReady:true,supportedReader:true,pendingSeconds:0,status:'Ready',mqttEnabled:false,mqttReady:true,mqttConnected:true,mqttVerifiedTransport:true,clockReady:true,mqttTopic:'ESP_test/desfire/auth',cards:[
     {uid:'04010203040506',label:'<b>Untrusted name</b>',persistent:false,revoked:false}
   ]};
   const context=vm.createContext({
@@ -48,6 +48,8 @@ const {elements,requests,context}=secure;
 assert.equal(requests[0].url,'/desfire/cards');
 assert.equal(requests[0].options.headers['X-Desfire-Admin'],'1');
 assert.equal(elements.get('enrollPanel').hidden,false);
+assert.equal(elements.get('enableMqtt').disabled,true);
+assert.equal(elements.get('mqttTopic').textContent,'Topic: ESP_test/desfire/auth');
 assert.equal(elements.get('cards').children[0].children[0].children[0].textContent,'<b>Untrusted name</b>');
 elements.get('label').value='Test';
 elements.get('aid').value='010203';
@@ -65,4 +67,16 @@ assert.deepEqual(JSON.parse(post.options.body),{action:'stage',label:'Test',aid:
   key:'0123456789abcdef0123456789abcdef',persistent:true,acceptFlashRisk:true});
 await vm.runInContext("mutate({action:'cancel'})",context);
 assert.ok(requests.some(r=>r.options.method==='POST'&&JSON.parse(r.options.body).action==='cancel'));
-console.log('Embedded DESFire admin page: HTTPS guard, safe rendering and enrollment tests passed');
+elements.get('acceptBrokerRisk').checked=true;
+elements.get('acceptBrokerRisk').handlers.change();
+assert.equal(elements.get('enableMqtt').disabled,false);
+elements.get('enableMqtt').handlers.click();
+await drain();
+assert.ok(requests.some(r=>r.options.method==='POST'&&JSON.parse(r.options.body).action==='mqtt'&&JSON.parse(r.options.body).enabled===true));
+secure.data.mqttEnabled=true;
+await vm.runInContext('refresh()',context);
+assert.equal(elements.get('disableMqtt').disabled,false);
+elements.get('disableMqtt').handlers.click();
+await drain();
+assert.ok(requests.some(r=>r.options.method==='POST'&&JSON.parse(r.options.body).action==='mqtt'&&JSON.parse(r.options.body).enabled===false));
+console.log('Embedded DESFire admin page: HTTPS, enrollment and MQTT safety checks passed');

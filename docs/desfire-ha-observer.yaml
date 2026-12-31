@@ -1,0 +1,34 @@
+# Experimental observer: does NOT unlock any door.
+# Replace the MQTT topic and reader ID with the values from your reader.
+# Require validated TLS, dedicated broker account and exact-topic ACL first.
+alias: Puerta Calle - NFC DESFire - Verificar eventos
+description: Comprueba resultados DESFire sin accionar la cerradura
+mode: single
+triggers:
+  - trigger: mqtt
+    topic: "REPLACE_WITH_CLIENT_ID/desfire/auth"
+    qos: 0
+conditions:
+  - condition: template
+    value_template: >-
+      {% set p = trigger.payload_json | default({}) %}
+      {% if p is mapping %}
+        {% set age = as_timestamp(now()) - (p.get('issuedAt', 0) | float(0)) %}
+        {{ p.get('schema') == 1
+           and p.get('method') == 'desfire_ev2'
+           and p.get('readerId') == 'REPLACE_WITH_READER_ID'
+           and p.get('authenticated') is boolean
+           and p.get('eventId', '') | length > 0
+           and -1 <= age <= 5 }}
+      {% else %}
+        false
+      {% endif %}
+actions:
+  - action: persistent_notification.create
+    data:
+      notification_id: puerta_calle_desfire_prueba
+      title: "Puerta Calle - Prueba DESFire"
+      message: >-
+        {{ 'Verificada' if trigger.payload_json.authenticated else 'Denegada' }}
+        — {{ trigger.payload_json.name | default('Tarjeta') }}.
+        No se ha accionado la cerradura.

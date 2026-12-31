@@ -179,6 +179,9 @@ void setup() {
   hardwareManager = std::make_unique<HardwareManager>(configManager.getConfig<espConfig::actions_config_t>());
   lockManager = std::make_unique<LockManager>(configManager.getConfig<espConfig::misc_config_t>(), configManager.getConfig<espConfig::actions_config_t>());
   mqttManager = std::make_unique<MqttManager>(configManager);
+  desfire::Manager::instance().setEventSink([](const desfire::AccessEvent& event) {
+    return mqttManager && mqttManager->publishDesfireAccess(event);
+  });
   homekitLock = std::make_unique<HomeKitLock>(lambda, *lockManager, configManager, readerDataManager);
   espConfig::misc_config_t miscConfig = configManager.getConfig<espConfig::misc_config_t>();
   static const char* TAG = "Main";

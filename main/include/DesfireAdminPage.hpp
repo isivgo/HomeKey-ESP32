@@ -27,7 +27,7 @@ button{border:1px solid var(--line);background:var(--panel);color:var(--ink);fon
 <main>
 <a href="/misc">← System Settings</a>
 <h1>DESFire NFC cards</h1>
-<p class="muted">AES verification of prepared cards. Experimental: no lock or authenticated MQTT events.</p>
+<p class="muted">AES verification of prepared cards. Experimental: optional verified MQTT events, no local lock command.</p>
 <noscript><p>JavaScript is required to manage cards.</p></noscript>
 <section class="panel" aria-live="polite">
 <h2>Reader status</h2>
@@ -38,6 +38,15 @@ button{border:1px solid var(--line);background:var(--panel);color:var(--ink);fon
 <button id="cancel" type="button">Cancel enrollment</button>
 </div>
 <p id="error" class="message" role="alert"></p>
+</section>
+<section class="panel">
+<h2>Home Assistant / MQTT</h2>
+<p id="mqttStatus" class="muted">Loading…</p>
+<p id="mqttTopic" class="muted"></p>
+<p class="muted">Requires MQTT TLS with a trusted CA, hostname validation, broker credentials, topic ACL and synchronized clock. Disabled after every reboot or OTA. Events are never retained or queued for reconnect.</p>
+<label class="check"><input id="acceptBrokerRisk" type="checkbox">I have secured the broker topic and configured the recipient to reject stale authentication events.</label>
+<button id="enableMqtt" type="button" class="primary">Enable events until reboot</button>
+<button id="disableMqtt" type="button">Disable events</button>
 </section>
 <section class="panel">
 <h2>Registered cards <span id="count" class="muted"></span></h2>
@@ -72,6 +81,8 @@ function node(tag,value,cls){const n=document.createElement(tag);if(value!==unde
 function setButtons(){
   byId('start').disabled=busy||!state||!state.storageReady||!state.rngReady||!state.supportedReader||state.pendingSeconds>0||(byId('persistent').checked&&!byId('acceptFlashRisk').checked);
   byId('cancel').disabled=busy||!state||!state.pendingSeconds;
+  byId('enableMqtt').disabled=busy||!state||state.mqttEnabled||!state.mqttReady||!state.storageReady||!state.rngReady||!state.supportedReader||!byId('acceptBrokerRisk').checked;
+  byId('disableMqtt').disabled=busy||!state||!state.mqttEnabled;
   byId('risk').hidden=!byId('persistent').checked;
 }
 async function request(payload){
@@ -93,12 +104,15 @@ function render(){
   if(!state){
     text('status','Card registry unavailable');
     text('details','');
+    text('mqttStatus','Unavailable');text('mqttTopic','');
     cards.append(node('p','No registry data available.','muted'));
     byId('key').value='';
     setButtons();
     return;
   }
   text('status',state.status);
+  text('mqttStatus',(state.mqttEnabled?'Enabled for this boot':'Disabled')+' · '+(state.mqttReady?'Secure connection ready':(!state.mqttVerifiedTransport?'Verified TLS and valid broker credentials required':!state.mqttConnected?'Broker disconnected':!state.clockReady?'Clock not synchronized':'Invalid or conflicting topic')));
+  text('mqttTopic',state.mqttTopic?'Topic: '+state.mqttTopic:'No valid topic');
   text('details','Storage: '+(state.storageReady?'ready':'unavailable')+' · Secure RNG: '+(state.rngReady?'ready':'unavailable')+' · '+(state.supportedReader?'PN532':'Unsupported reader'));
   text('countdown','Present the prepared card within '+state.pendingSeconds+' s. One authentication attempt; remove it afterward.');
   if(!state.cards.length)cards.append(node('p','No cards registered.','muted'));
@@ -135,6 +149,9 @@ async function mutate(payload){
 byId('persistent').addEventListener('change',()=>{if(!byId('persistent').checked)byId('acceptFlashRisk').checked=false;setButtons()});
 byId('acceptFlashRisk').addEventListener('change',setButtons);
 byId('cancel').addEventListener('click',()=>mutate({action:'cancel'}));
+byId('acceptBrokerRisk').addEventListener('change',setButtons);
+byId('enableMqtt').addEventListener('click',()=>{if(!byId('enableMqtt').disabled)mutate({action:'mqtt',enabled:true,acceptBrokerRisk:true})});
+byId('disableMqtt').addEventListener('click',()=>{if(!byId('disableMqtt').disabled){byId('acceptBrokerRisk').checked=false;mutate({action:'mqtt',enabled:false})}});
 byId('enroll').addEventListener('submit',async e=>{
   e.preventDefault();
   if(busy||!state||!state.storageReady||!state.rngReady||!state.supportedReader||state.pendingSeconds)return;

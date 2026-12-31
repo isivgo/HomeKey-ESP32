@@ -365,6 +365,7 @@ void WebServerManager::end() {
   ESP_LOGI(TAG, "Ending WebServerManager...");
   m_httpsActive = false;
   desfire::Manager::instance().cancel();
+  desfire::Manager::instance().setMqttEnabled(false);
 
   if(!m_isInitialized) return;
 
@@ -608,6 +609,13 @@ esp_err_t WebServerManager::handleDesfireCards(httpd_req_t *req) {
   JsonBuilder data = JsonBuilder::object();
   data.addBool("storageReady", state.storageReady);
   data.addBool("rngReady", state.rngReady);
+  data.addBool("mqttEnabled", state.mqttEnabled);
+  const auto mqtt = instance->m_mqttManager ? instance->m_mqttManager->desfireStatus() : MqttManager::DesfireStatus{};
+  data.addBool("mqttReady", mqtt.ready());
+  data.addBool("mqttConnected", mqtt.connected);
+  data.addBool("mqttVerifiedTransport", mqtt.verifiedTransport);
+  data.addBool("clockReady", mqtt.clockReady);
+  data.addString("mqttTopic", mqtt.topic.c_str());
   data.addBool("supportedReader", instance->m_configManager.getConfig<espConfig::misc_config_t>().nfcReaderType == 0);
   data.addNumber("pendingSeconds", state.pendingSeconds);
   data.addString("status", state.status.c_str());
@@ -694,6 +702,17 @@ esp_err_t WebServerManager::handleDesfireMutation(httpd_req_t *req) {
     if (card.persistent && !cJSON_IsTrue(value("acceptFlashRisk")))
       return sendJsonError(req, "Persistent storage requires acknowledging physical key extraction risk");
     error = manager.stage(card);
+  } else if (action == "mqtt") {
+    auto enabled = value("enabled");
+    if (!cJSON_IsBool(enabled)) return sendJsonError(req, "Invalid MQTT setting");
+    if (cJSON_IsTrue(enabled)) {
+      if (!cJSON_IsTrue(value("acceptBrokerRisk")))
+        return sendJsonError(req, "Confirm broker topic ACL and receiver freshness validation");
+      if (instance->m_configManager.getConfig<espConfig::misc_config_t>().nfcReaderType != 0 ||
+          !instance->m_mqttManager || !instance->m_mqttManager->desfireStatus().ready())
+        return sendJsonError(req, "Verified MQTT TLS, authenticated broker, PN532 and valid clock required");
+    }
+    error = manager.setMqttEnabled(cJSON_IsTrue(enabled));
   } else if (action == "cancel") {
     manager.cancel();
   } else if (action == "revoke") {

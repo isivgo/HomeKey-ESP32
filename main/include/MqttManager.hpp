@@ -2,6 +2,9 @@
 #include "app_event_loop.hpp"
 #include "eventStructs.hpp"
 #include "mqtt_client.h"
+#include "DesfireAccessEvent.hpp"
+#include <atomic>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -42,6 +45,16 @@ public:
      * @return True if connected, false otherwise.
      */
     bool isConnected() const;
+
+    struct DesfireStatus {
+        std::string topic;
+        bool verifiedTransport = false;
+        bool connected = false;
+        bool clockReady = false;
+        bool ready() const { return verifiedTransport && connected && clockReady && !topic.empty(); }
+    };
+    DesfireStatus desfireStatus() const;
+    bool publishDesfireAccess(const desfire::AccessEvent& event);
 
     /**
      * @brief Gets the last MQTT error code.
@@ -109,7 +122,11 @@ private:
     const espConfig::mqtt_ssl_t& m_mqttSslConfig;
     esp_mqtt_client_handle_t m_client;
     const std::string &device_name;
-    bool m_isConnected = false;
+    std::atomic<bool> m_isConnected{false};
+    // Protect the live MQTT handle and transport snapshot for DESFire sends.
+    mutable std::mutex m_desfireMutex;
+    std::string m_desfireTopic;
+    bool m_desfireVerifiedTransport = false;
     
     // SSL/TLS related members
     bool m_sslConfigured;

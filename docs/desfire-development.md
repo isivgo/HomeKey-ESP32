@@ -1,6 +1,53 @@
-# External NFC credentials — 0.9.3-desfire-dev.1
+# External NFC credentials — 0.9.4-desfire-dev.1
 
-## 0.9.3: verified enrollment, registry, revocation (experimental)
+## 0.9.4: dedicated authentication results (experimental)
+
+- The original HomeKey and generic NFC topic is unchanged. The new topic is
+  `<MQTT client ID>/desfire/auth`; the exact topic is displayed in the NFC cards
+  administration page. The client ID must be a single safe topic segment, and
+  the topic must not collide with existing event or command topics.
+- Events are **off by default and disarmed on every reboot or OTA**. Enable
+  explicitly from the HTTPS-authenticated NFC cards page only after applying
+  broker ACLs. The reader requires validated MQTT TLS with a CA certificate,
+  hostname checking, authenticated broker credentials (username/password or a
+  client certificate and key), an established connection and a valid clock.
+  If needed, time synchronization is started with `pool.ntp.org`; configure a
+  reachable DNS/NTP network. The timestamp is a freshness aid, not proof of
+  authentication by itself. Protect the broker and network/time source.
+- Only normal taps of previously verified registered credentials emit access
+  results. Enrollment (including a successful enrollment), unknown cards and
+  other NFC types never emit a positive DESFire event. A revoked credential,
+  bad tag or failed challenge can emit `authenticated: false`. Never use the
+  UID alone as proof. Do not copy DESFire UIDs into the legacy NFC allowlist.
+- Events use QoS 0 and retain=false. No retry/outbox after offline scans; a
+  failed send requires another physical tap. The underlying MQTT send may
+  block until the transport timeout; the receiver must reject stale messages.
+  No local relay, HomeKit lock or hardware actions are activated by this flow.
+- Example payload (all identifiers are synthetic):
+
+  ```json
+  {"schema":1,"method":"desfire_ev2","uid":"04010203040506","name":"Example","readerId":"ABCDEF123456","authenticated":true,"reason":"verified","issuedAt":1790000000,"eventId":"1790000000-1234567"}
+  ```
+
+- Keep an individually authenticated broker account for this reader and
+  permit only it to publish to the exact DESFire topic; Home Assistant only
+  needs read access to that topic. No wildcard publisher or anonymous access.
+  Clear any previous retained value, do not allow retained authentication
+  messages, protect the HA connection, and reject events with an unexpected
+  reader, schema, credential or timestamp (>5 seconds old or >1 second in
+  the future). QoS 0/retain=false and timestamps limit accidental delayed
+  delivery; they are not an application-level replay guarantee. An eventual
+  production automation must also deduplicate event IDs and enforce its own
+  access policy. The bundled `desfire-ha-observer.yaml` is **observation only**;
+  it cannot open the door. Do not enable door opening until real card and
+  TLS/reconnect tests pass.
+- The current milestone still does not write blank cards. Preparing them
+  securely requires a separately reviewed application/key personalization
+  mechanism, positive and negative hardware tests and a recovery plan.
+  Do not test irreversible key changes on deployed cards.
+
+
+## 0.9.3: verified enrollment, registry, revocation (prior milestone)
 
 System Settings > Quick Actions > NFC cards opens a separate administration page at
 `/desfire-admin`. The page is embedded in the application flash rather than
@@ -37,7 +84,7 @@ byte first). Stop and cancel if uncertain which application/key was configured.
    to the legacy UID event. Up to 16 records, including tombstones, are
    supported. A persistent revoked record may only be replaced by a newly
    verified persistent credential for the same UID.
-5. The prototype emits **no new authenticated MQTT or lock events**. Do not
+5. In v0.9.3 the prototype emitted **no authenticated MQTT or lock events**. In v0.9.4 MQTT events can be explicitly enabled as described above; there is still no local lock event. Do not
    add enrolled or revoked UIDs to Home Assistant's legacy UID allowlist.
    Known card selectors are consumed even on failed authentication, and
    unrelated ordinary tags continue through the original flow.
@@ -176,7 +223,7 @@ not erase the working reader. Validate with the original PN532 and W5500 wiring.
   window, unique keys, revocation, opt-in persistence, and UI. Blank-card
   personalization and production-grade at-rest protection remain open.
 - 0.9.4: separate authenticated NFC result topic, non-retained events, broker
-  ACLs/TLS and explicit HA authorization; keep original HomeKey interface.
+  ACLs/TLS and HA observation implemented; physical integration remains to be tested.
 - 0.9.5: rollback/recovery, key protection, threat and hardware testing.
 - 1.0.0: stable only after verification.
 
