@@ -1,8 +1,12 @@
-# External NFC credentials — 0.9.3-desfire-dev
+# External NFC credentials — 0.9.3-desfire-dev.1
 
 ## 0.9.3: verified enrollment, registry, revocation (experimental)
 
-System Settings > NFC cards adds a separate administration interface. It
+System Settings > Quick Actions > NFC cards opens a separate administration page at
+`/desfire-admin`. The page is embedded in the application flash rather than
+LittleFS to retain the original 128 KiB filesystem. GitHub Actions now checks
+the actual LittleFS image before the full firmware build. No partition changes
+or factory reflash are required. It
 requires **actual HTTPS**, web authentication and a non-default password of
 at least 12 characters. Requests use a non-simple same-origin header. No
 credential key is returned by the API or logged. The default upstream

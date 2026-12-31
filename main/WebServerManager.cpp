@@ -17,6 +17,7 @@
 #include "MqttManager.hpp"
 #include "NfcManager.hpp"
 #include "DesfireManager.hpp"
+#include "DesfireAdminPage.hpp"
 #include "ReaderDataManager.hpp"
 #include "cJSON.h"
 #include "config.hpp"
@@ -520,6 +521,7 @@ void WebServerManager::setupRoutes() {
       {"/certificates", HTTP_DELETE, handleCertificateDelete, this},
 
       // Separate experimental DESFire administration (not captive portal).
+      {"/desfire-admin", HTTP_GET, handleDesfireAdminPage, this},
       {"/desfire/cards", HTTP_GET, handleDesfireCards, this},
       {"/desfire/cards", HTTP_POST, handleDesfireMutation, this},
 
@@ -548,6 +550,25 @@ void WebServerManager::setupRoutes() {
 // ============================================================================
 // Experimental DESFire administration. No unlock service.
 // ============================================================================
+
+esp_err_t WebServerManager::handleDesfireAdminPage(httpd_req_t *req) {
+  auto* instance = getInstance(req);
+  if (!instance) return httpd_resp_send_500(req);
+  // Public static HTML contains no credentials or user data. Never ask for
+  // a Basic Auth password on cleartext HTTP. The UI displays an HTTPS
+  // requirement and the API independently enforces the real TLS transport.
+  if (instance->m_httpsActive && !instance->basicAuth(req))
+    return sendAuthFailure(req);
+  httpd_resp_set_type(req, "text/html; charset=utf-8");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+  httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
+  httpd_resp_set_hdr(req, "Referrer-Policy", "no-referrer");
+  httpd_resp_set_hdr(req, "Content-Security-Policy",
+                     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                     "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+  return httpd_resp_send(req, desfire::kAdminPage, sizeof(desfire::kAdminPage) - 1);
+}
 
 bool WebServerManager::requireDesfireAdmin(httpd_req_t *req, WebServerManager *instance) {
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");

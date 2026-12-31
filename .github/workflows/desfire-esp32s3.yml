@@ -53,6 +53,9 @@ jobs:
             tests/desfire_manager_test.cpp -lcrypto -o /tmp/desfire_manager_test
           /tmp/desfire_manager_test
 
+      - name: Test embedded DESFire administration page
+        run: node tests/desfire_admin_page_test.mjs
+
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -73,6 +76,13 @@ jobs:
           bun install
           bun run build
           find dist -type f -regex '.*\.\(html\|css\|br\|js\|json\.gz\)' -delete
+
+      - name: Preflight the original 128 KiB LittleFS image
+        run: |
+          python3 -m venv "$RUNNER_TEMP/littlefs-check"
+          "$RUNNER_TEMP/littlefs-check/bin/python" -m pip install littlefs-python==0.15.0
+          "$RUNNER_TEMP/littlefs-check/bin/python" -m littlefs create data/dist "$RUNNER_TEMP/littlefs-preflight.bin" -v --fs-size=0x20000 --name-max=64 --block-size=4096
+          test "$(stat -c %s "$RUNNER_TEMP/littlefs-preflight.bin")" -eq 131072
 
       # Cache compiler objects only; do not reuse sdkconfig, partitions, or
       # firmware outputs across builds or encrypted/unencrypted variants.

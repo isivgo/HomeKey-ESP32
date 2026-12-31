@@ -19,7 +19,7 @@ execute_process(
 if(GIT_EXACT_TAG MATCHES "^dev" AND GIT_COMMIT_HASH)
     set(PROJECT_VER "${GIT_COMMIT_HASH}")
 endif()
-set(PROJECT_VER "0.9.3-desfire-dev")
+set(PROJECT_VER "0.9.3-desfire-dev.1")
 idf_build_set_property(MINIMAL_BUILD ON)
 project(HomeKey-ESP32)
 idf_build_get_property(IDF_TARGET IDF_TARGET)
