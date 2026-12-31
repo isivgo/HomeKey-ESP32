@@ -142,6 +142,9 @@ private:
   static esp_err_t handleCertificateUpload(httpd_req_t *req);
   static esp_err_t handleCertificateStatus(httpd_req_t *req);
   static esp_err_t handleCertificateDelete(httpd_req_t *req);
+  static esp_err_t handleDesfireCards(httpd_req_t *req);
+  static esp_err_t handleDesfireMutation(httpd_req_t *req);
+  static bool requireDesfireAdmin(httpd_req_t *req, WebServerManager *instance);
 
   static void captivePortalSaveTask(void* pvParameters);
   static void captivePortalEthSaveTask(void* pvParameters);
@@ -217,6 +220,7 @@ private:
   uint64_t m_lastReportedWsFrameDropped{0};
   std::atomic<bool> m_otaInProgress{false};
   bool m_isInitialized{false};
+  std::atomic<bool> m_httpsActive{false};
 
   std::mutex m_authDigestMutex;
   std::string m_authDigest;

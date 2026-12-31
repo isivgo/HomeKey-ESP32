@@ -14,6 +14,7 @@
 	} from "$lib/types/api";
 	import { diff } from "$lib/utils/objDiff";
 	import HardwareConfig from "$lib/components/HardwareConfig.svelte";
+	import DesfireCards from "$lib/components/DesfireCards.svelte";
 	import EthernetIpConfig from "$lib/components/EthernetIpConfig.svelte";
 	import CertManager from "$lib/components/CertManager.svelte";
 	import PairingQR from "$lib/components/PairingQR.svelte";
@@ -34,7 +35,7 @@
 		error = $bindable() 
 	}: Props = $props();
 
-	let activeTab = $state<'homekit' | 'hardware' | 'keypad' | 'network' | 'security'>('homekit');
+	let activeTab = $state<'homekit' | 'hardware' | 'keypad' | 'network' | 'security' | 'desfire'>('homekit');
 
 	// svelte-ignore state_referenced_locally
 	let miscConfig = $state<MiscConfig>($state.snapshot(misc));
@@ -52,6 +53,7 @@
 
   const saveMiscConfig = async (e: any) => {
       e.preventDefault();
+      if (activeTab === 'desfire') return;
       try {
           if (!miscConfig || !misc) return;
           
@@ -348,6 +350,15 @@
 						<path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
 					</svg>
 					<span class="text-[10px] sm:text-xs mt-0.5">Security</span>
+				</button>
+				<button type="button"
+					class="flex-1 tab flex-col py-2 rounded-lg transition-colors {activeTab === 'desfire' ? 'bg-base-100 text-primary font-medium shadow-sm' : 'text-base-content/60 hover:bg-base-200'}"
+					onclick={() => activeTab = 'desfire'}>
+					<svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+						<rect x="3" y="5" width="18" height="14" rx="2"/>
+						<path d="M7 10h4m-4 4h7" stroke-linecap="round"/>
+					</svg>
+					<span class="text-[10px] sm:text-xs mt-0.5">NFC cards</span>
 				</button>
 			</div>
 
@@ -724,6 +735,10 @@
 						</div>
 					{/if}
 
+					{#if activeTab === 'desfire'}
+						<DesfireCards />
+					{/if}
+
 					{#if activeTab === 'security'}
 						<div class="space-y-6">
 							<!-- Web Authentication Section -->
@@ -821,8 +836,10 @@
 
 			<!-- Actions -->
 			<div class="flex gap-2">
-				<button type="submit" class="btn btn-primary">Save & Apply changes</button>
-				<button type="button" class="btn btn-outline" onclick={resetForm}>Reset</button>
+				{#if activeTab !== 'desfire'}
+					<button type="submit" class="btn btn-primary">Save & Apply changes</button>
+					<button type="button" class="btn btn-outline" onclick={resetForm}>Reset</button>
+				{/if}
 			</div>
 		</form>
 	{/if}

@@ -1,0 +1,154 @@
+// Test-only platform doubles; the real ESP-IDF RNG/NVS must be bench tested.
+#include "DesfireManager.hpp"
+#include "DesfireAuthMbedtls.hpp"
+#include "NfcReader.hpp"
+#include "bootloader_random.h"
+#include "esp_timer.h"
+#include <openssl/evp.h>
+#include <algorithm>
+#include <cassert>
+#include <cstring>
+#include <iostream>
+#include <memory>
+
+using namespace desfire;
+using Bytes = std::vector<uint8_t>;
+
+static const std::array<uint8_t,16> rndA{0xb9,0x8f,0x4c,0x50,0xcf,0x1c,0x2e,0x08,0x4f,0xd1,0x50,0xe3,0x39,0x92,0xb0,0x48};
+static const std::array<uint8_t,16> rndB{0x91,0x51,0x79,0x75,0x19,0x0d,0xce,0xa6,0x10,0x49,0x48,0xef,0xa3,0x08,0x5c,0x1b};
+
+// Replace only the ESP-specific crypto adapter with a fixture. The real
+// protocol engine and Manager run unchanged.
+static bool aes(const AesKey& key, bool encrypt, const uint8_t* input,
+                std::size_t length, uint8_t* output) {
+    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>
+        ctx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+    uint8_t iv[16]{};
+    int n = 0, f = 0;
+    return ctx && EVP_CipherInit_ex(ctx.get(), EVP_aes_128_cbc(), nullptr,
+                                   key.data(), iv, encrypt) == 1 &&
+        EVP_CIPHER_CTX_set_padding(ctx.get(), 0) == 1 &&
+        EVP_CipherUpdate(ctx.get(), output, &n, input, static_cast<int>(length)) == 1 &&
+        EVP_CipherFinal_ex(ctx.get(), output + n, &f) == 1 &&
+        n + f == static_cast<int>(length);
+}
+
+bool MbedtlsAuthCrypto::random(uint8_t* output, std::size_t length) {
+    assert(drbg_.seeded && length == rndA.size());
+    std::copy(rndA.begin(), rndA.end(), output);
+    return true;
+}
+bool MbedtlsAuthCrypto::cbc(const AesKey& key, bool encrypt, const uint8_t* input,
+                            std::size_t length, uint8_t* output) {
+    return aes(key, encrypt, input, length, output);
+}
+
+struct Reader : INfcReader {
+    Credential card;
+    unsigned calls = 0;
+    bool reject = false;
+    explicit Reader(Credential c) : card(c) {}
+    bool exchangeApdu(const Bytes& in, Bytes& out, uint32_t) override {
+        ++calls;
+        if (in[1] == 0x5a) {
+            assert(in == Bytes({0x90,0x5a,0,0,3,card.aid[0],card.aid[1],card.aid[2],0}));
+            out = {0x91,0};
+        } else if (in[1] == 0x71) {
+            assert(in == Bytes({0x90,0x71,0,0,2,card.keyNo,0,0}));
+            if (reject) { out = {0x91,0xae}; return true; }
+            out.resize(16);
+            assert(aes(card.key,true,rndB.data(),16,out.data()));
+            out.push_back(0x91); out.push_back(0xaf);
+        } else if (in[1] == 0xaf) {
+            assert(in.size() == 38);
+            uint8_t plain[32]{};
+            assert(aes(card.key,false,in.data()+5,32,plain));
+            assert(std::equal(rndA.begin(),rndA.end(),plain));
+            for (std::size_t i=0;i<16;++i) assert(plain[16+i] == rndB[(i+1)%16]);
+            std::fill(std::begin(plain), std::end(plain), 0);
+            for (std::size_t i=0;i<16;++i) plain[4+i]=rndA[(i+1)%16];
+            out.resize(32);
+            assert(aes(card.key,true,plain,32,out.data()));
+            out.push_back(0x91); out.push_back(0);
+        } else { assert(false); }
+        return true;
+    }
+    bool init() override { return true; }
+    void stop() override {}
+    bool isConnected() const override { return true; }
+    uint8_t getFwMajor() const override { return 0; }
+    uint8_t getFwMinor() const override { return 0; }
+    bool beginDiscovery() override { return true; }
+    bool pollForTag(Bytes&, std::array<uint8_t,2>&, uint8_t&, uint32_t) override { return false; }
+    bool isTagStillPresent() override { return true; }
+    void releaseTag() override {}
+    void endDiscovery() override {}
+    bool healthCheck() override { return true; }
+    bool updateECP() override { return true; }
+};
+
+Credential makeCard(uint8_t n, bool persistent = false) {
+    Credential c;
+    c.uid = {4,1,2,3,4,5,n}; c.aid = {1,2,3}; c.persistent = persistent;
+    for (unsigned i=0;i<c.key.size();++i) c.key[i] = uint8_t(n+i);
+    std::strcpy(c.label.data(),"Test");
+    return c;
+}
+Bytes bytes(const Credential& c) { return Bytes(c.uid.begin(),c.uid.end()); }
+
+int main() {
+    auto& manager = Manager::instance();
+    manager.begin();
+    assert(manager.snapshot().rngReady && manager.snapshot().storageReady);
+    assert(!testEntropyEnabled);
+    const auto c1=makeCard(1);
+    Reader r1(c1);
+    assert(!manager.handle(r1,bytes(c1),0x20,true) && !r1.calls);
+    assert(manager.stage(c1)==nullptr && manager.snapshot().pendingSeconds==60);
+    assert(manager.stage(c1)!=nullptr);
+    testClockUs=61LL*1000000;
+    manager.expire();
+    assert(manager.snapshot().pendingSeconds==0 && !manager.handle(r1,bytes(c1),0x20,true));
+    assert(manager.stage(c1)==nullptr);
+    assert(manager.handle(r1,Bytes({4,1,2,3}),0x20,true) && !r1.calls);
+    assert(manager.snapshot().cards.empty() && !manager.snapshot().pendingSeconds);
+    assert(manager.stage(c1)==nullptr);
+    assert(manager.handle(r1,bytes(c1),0x20,false) && !r1.calls);
+    assert(manager.snapshot().cards.empty());
+    assert(manager.stage(c1)==nullptr);
+    r1.reject=true;
+    assert(manager.handle(r1,bytes(c1),0x20,true) && r1.calls==2);
+    assert(manager.snapshot().cards.empty());
+    r1.calls=0; r1.reject=false;
+    assert(manager.stage(c1)==nullptr);
+    assert(manager.handle(r1,bytes(c1),0x20,true) && r1.calls==3);
+    assert(manager.snapshot().cards.size()==1 && !testNvsWrites);
+    r1.calls=0;
+    assert(manager.handle(r1,bytes(c1),0,false) && r1.calls==0);
+    assert(manager.handle(r1,bytes(c1),0x20,true) && r1.calls==3);
+    assert(manager.revoke(c1.uid)==nullptr);
+    r1.calls=0;
+    assert(manager.handle(r1,bytes(c1),0x20,true) && !r1.calls);
+    const auto c2=makeCard(2,true);
+    Reader r2(c2);
+    assert(manager.stage(c2)==nullptr);
+    assert(manager.handle(r2,bytes(c2),0x20,true) && r2.calls==3);
+    assert(testNvsWrites==1);
+    Registry persisted;
+    assert(persisted.decode(testNvsBlob) && persisted.entries().size()==1);
+    assert(persisted.find(c2.uid) && !persisted.find(c2.uid)->revoked);
+    assert(manager.revoke(c2.uid)==nullptr);
+    assert(persisted.decode(testNvsBlob) && persisted.find(c2.uid)->revoked &&
+           persisted.find(c2.uid)->key==AesKey{});
+    const auto c3=makeCard(3,true);
+    Reader r3(c3);
+    assert(manager.stage(c3)==nullptr);
+    manager.cancel();
+    assert(!manager.snapshot().pendingSeconds && !manager.handle(r3,bytes(c3),0x20,true));
+    assert(manager.stage(c3)==nullptr);
+    testNvsFail=true;
+    assert(manager.handle(r3,bytes(c3),0x20,true));
+    assert(!manager.snapshot().storageReady && manager.snapshot().cards.size()==2);
+    assert(manager.stage(c3)!=nullptr);
+    std::cout << "DESFire enrollment, timeout, failure, revocation and storage flow checks passed\n";
+}

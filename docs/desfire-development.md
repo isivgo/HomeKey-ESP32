@@ -1,4 +1,71 @@
-# External NFC credentials — 0.9.2-desfire-dev
+# External NFC credentials — 0.9.3-desfire-dev
+
+## 0.9.3: verified enrollment, registry, revocation (experimental)
+
+System Settings > NFC cards adds a separate administration interface. It
+requires **actual HTTPS**, web authentication and a non-default password of
+at least 12 characters. Requests use a non-simple same-origin header. No
+credential key is returned by the API or logged. The default upstream
+unencrypted firmware does not protect stored NVS keys against physical flash
+extraction. Enrollment defaults to RAM-only storage; persistence requires a
+separate acknowledgment. Revocation wipes the live key but cannot guarantee
+erasure of older NVS flash pages. Use a protected hardware environment and
+appropriately encrypted firmware before relying on permanent credentials for
+production access.
+
+A card must already have a DESFire AES application and a unique random 128-bit
+key, and use its stable seven-byte UID. This version **does not create
+applications or write keys to blank cards**. That is a separate provisioning
+step, which requires an authorized personalization tool and safe secure
+messaging. The AID field accepts three native on-wire bytes (least-significant
+byte first). Stop and cancel if uncertain which application/key was configured.
+
+1. Enable HTTPS and web authentication in the Security tab, configure a
+   trusted HTTPS certificate, then reconnect over HTTPS.
+2. Enter the cardholder name, native AID, key number and the unique AES key.
+   Leave persistence off for bench testing.
+3. Start enrollment; a 60-second, single-attempt window opens. Present the
+   already personalized card. The NFC task performs mutual AES authentication
+   and registers the card only on success. HomeKey is checked first.
+4. The list shows the name, UID selector, persistence and verified/revoked
+   state, never the AES key. Repeat a tap to see the test authentication
+   result. Revoke a card to remove its live key; a tombstone prevents fallback
+   to the legacy UID event. Up to 16 records, including tombstones, are
+   supported. A persistent revoked record may only be replaced by a newly
+   verified persistent credential for the same UID.
+5. The prototype emits **no new authenticated MQTT or lock events**. Do not
+   add enrolled or revoked UIDs to Home Assistant's legacy UID allowlist.
+   Known card selectors are consumed even on failed authentication, and
+   unrelated ordinary tags continue through the original flow.
+
+The registry uses a dedicated NVS namespace, with a bounded versioned blob,
+transactional updates, duplicate-key checks and failure-closed behavior on
+storage errors. No eFuse, partition layout, HomeKey credential or pairing
+changes are performed. The ESP32-S3 RNG is seeded during early setup using
+Espressif's documented temporary hardware entropy source, before RF/ADC
+startup. The DRBG fails closed if initialization/reseed fails; it has a
+4096-request per-boot limit. Physical ESP32-S3/Pn532 testing is still needed.
+
+Host test:
+
+```sh
+c++ -std=c++17 -Wall -Wextra -Werror -I main/include \
+  main/DesfireRegistry.cpp tests/desfire_registry_test.cpp -o /tmp/desfire_registry_test
+/tmp/desfire_registry_test
+c++ -std=c++17 -Wall -Wextra -Werror -DCONFIG_IDF_TARGET_ESP32S3=1 \
+  -I tests/desfire_platform_stubs -I main/include \
+  main/DesfireAuth.cpp main/DesfireRegistry.cpp main/DesfireManager.cpp \
+  tests/desfire_manager_test.cpp -lcrypto -o /tmp/desfire_manager_test
+/tmp/desfire_manager_test
+```
+
+The second test uses platform doubles (clock, NVS, entropy and crypto adapter)
+with the actual manager and protocol engine. It is not a hardware or TLS test.
+
+ESP-IDF RNG reference:
+https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/system/random.html
+
+## Prior milestones
 
 ## 0.9.2: Ethernet static IPv4 and mutual-authentication protocol
 
@@ -101,8 +168,9 @@ not erase the working reader. Validate with the original PN532 and W5500 wiring.
 
 - 0.9.2: protocol engine and IPv4 configuration implemented; physical-card
   compatibility and secure RNG integration remain to be verified.
-- 0.9.3: administrator-only, short-lived provisioning, unique keys, revocation,
-  protected persistence and UI; no default keys usable for access.
+- 0.9.3: administrator-only enrollment of pre-personalized cards, 60-second
+  window, unique keys, revocation, opt-in persistence, and UI. Blank-card
+  personalization and production-grade at-rest protection remain open.
 - 0.9.4: separate authenticated NFC result topic, non-retained events, broker
   ACLs/TLS and explicit HA authorization; keep original HomeKey interface.
 - 0.9.5: rollback/recovery, key protection, threat and hardware testing.

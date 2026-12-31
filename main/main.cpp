@@ -8,6 +8,7 @@
 #include "HomeKitLock.hpp"
 #include "LockManager.hpp"
 #include "NfcManager.hpp"
+#include "DesfireManager.hpp"
 #include "ConfigManager.hpp"
 #include "ReaderDataManager.hpp"
 #include "HardwareManager.hpp"
@@ -134,6 +135,8 @@ void setup() {
     ESP_LOGE("Main", "Failed to initialize NVS. Aborting. err=%d", err);
     return;
   }
+  // Seed the separate DESFire CSPRNG before any RF or ADC subsystem starts.
+  desfire::Manager::instance().begin();
   if(!initLogging()){
     ESP_LOGE("Main", "Could not initialize logging. Aborting.");
     return;

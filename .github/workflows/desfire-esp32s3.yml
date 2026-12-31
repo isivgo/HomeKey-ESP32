@@ -44,6 +44,14 @@ jobs:
           c++ -std=c++17 -Wall -Wextra -Werror -I main/include \
             main/DesfireAuth.cpp tests/desfire_auth_test.cpp -lcrypto -o /tmp/desfire_auth_test
           /tmp/desfire_auth_test
+          c++ -std=c++17 -Wall -Wextra -Werror -I main/include \
+            main/DesfireRegistry.cpp tests/desfire_registry_test.cpp -o /tmp/desfire_registry_test
+          /tmp/desfire_registry_test
+          c++ -std=c++17 -Wall -Wextra -Werror -DCONFIG_IDF_TARGET_ESP32S3=1 \
+            -I tests/desfire_platform_stubs -I main/include \
+            main/DesfireAuth.cpp main/DesfireRegistry.cpp main/DesfireManager.cpp \
+            tests/desfire_manager_test.cpp -lcrypto -o /tmp/desfire_manager_test
+          /tmp/desfire_manager_test
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2

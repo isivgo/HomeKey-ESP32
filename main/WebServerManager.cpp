@@ -16,6 +16,7 @@
 #include "HomeSpan.h"
 #include "MqttManager.hpp"
 #include "NfcManager.hpp"
+#include "DesfireManager.hpp"
 #include "ReaderDataManager.hpp"
 #include "cJSON.h"
 #include "config.hpp"
@@ -252,6 +253,7 @@ bool WebServerManager::heapGuardOk(httpd_req_t *req, bool otherActive,
 
 void WebServerManager::begin() {
   ESP_LOGI(TAG, "Initializing...");
+  m_httpsActive = false;
 
   std::vector<uint8_t> sessionIdBytes(32);
   randombytes_buf(sessionIdBytes.data(), sessionIdBytes.size());
@@ -300,6 +302,7 @@ void WebServerManager::begin() {
   }
 
   if (httpd_ssl_start(&m_server, &ssl_config) == ESP_OK) {
+    m_httpsActive = isHttpsActive;
     ESP_LOGI(TAG, "HTTP server started, free heap: %zu", esp_get_free_heap_size());
   } else {
     ESP_LOGE(TAG, "Failed to start HTTP server");
@@ -359,6 +362,8 @@ BaseType_t task;
  */
 void WebServerManager::end() {
   ESP_LOGI(TAG, "Ending WebServerManager...");
+  m_httpsActive = false;
+  desfire::Manager::instance().cancel();
 
   if(!m_isInitialized) return;
 
@@ -514,6 +519,10 @@ void WebServerManager::setupRoutes() {
       {"/certificates", HTTP_GET, handleCertificateStatus, this},
       {"/certificates", HTTP_DELETE, handleCertificateDelete, this},
 
+      // Separate experimental DESFire administration (not captive portal).
+      {"/desfire/cards", HTTP_GET, handleDesfireCards, this},
+      {"/desfire/cards", HTTP_POST, handleDesfireMutation, this},
+
       // Catch-all (must be last)
       {"/*", HTTP_GET, handleRootOrHash, this}};
 
@@ -534,6 +543,149 @@ void WebServerManager::setupRoutes() {
     }
   }
   ESP_LOGI(TAG, "Routes setup complete");
+}
+
+// ============================================================================
+// Experimental DESFire administration. No unlock service.
+// ============================================================================
+
+bool WebServerManager::requireDesfireAdmin(httpd_req_t *req, WebServerManager *instance) {
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  if (!instance) {
+    httpd_resp_send_500(req);
+    return false;
+  }
+  const auto& config = instance->m_configManager.getConfig<espConfig::misc_config_t>();
+  // Check actual TLS transport, not merely the configured HTTPS flag
+  // (the original server can fall back to HTTP on low memory/start failure).
+  if (!instance->m_httpsActive || !config.webAuthEnabled ||
+      config.webUsername.empty() || config.webPassword.size() < 12 ||
+      config.webPassword == WEB_AUTH_PASSWORD) {
+    sendJsonError(req, "DESFire management requires active HTTPS and web authentication with a strong password (at least 12 characters).",
+                  "403 Forbidden");
+    return false;
+  }
+  if (!instance->basicAuth(req)) {
+    sendAuthFailure(req);
+    return false;
+  }
+  // Same-origin JS sends this non-simple header. No CORS permissions are
+  // granted; cross-origin forms and simple requests cannot mutate cards.
+  char header[8]{};
+  if (httpd_req_get_hdr_value_str(req, "X-Desfire-Admin", header, sizeof(header)) != ESP_OK ||
+      strcmp(header, "1") != 0) {
+    sendJsonError(req, "Missing DESFire administration header", "403 Forbidden");
+    return false;
+  }
+  return true;
+}
+
+esp_err_t WebServerManager::handleDesfireCards(httpd_req_t *req) {
+  auto* instance = getInstance(req);
+  if (!requireDesfireAdmin(req, instance)) return ESP_OK;
+  const auto state = desfire::Manager::instance().snapshot();
+  JsonBuilder data = JsonBuilder::object();
+  data.addBool("storageReady", state.storageReady);
+  data.addBool("rngReady", state.rngReady);
+  data.addBool("supportedReader", instance->m_configManager.getConfig<espConfig::misc_config_t>().nfcReaderType == 0);
+  data.addNumber("pendingSeconds", state.pendingSeconds);
+  data.addString("status", state.status.c_str());
+  data.withArray("cards", [&](JsonBuilder& array) {
+    for (const auto& card : state.cards) {
+      auto item = JsonBuilder::object();
+      const std::string uid = fmt::format("{:02X}", fmt::join(card.uid, ""));
+      item.addString("uid", uid.c_str());
+      item.addString("label", card.label.c_str());
+      item.addBool("persistent", card.persistent);
+      item.addBool("revoked", card.revoked);
+      array.addItemToArray(JsonGuard(std::move(item).release()));
+    }
+  });
+  const std::string response = JsonBuilder::object()
+      .addBool("success", true)
+      .addItem("data", std::move(data).release())
+      .toStringUnformatted();
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+}
+
+esp_err_t WebServerManager::handleDesfireMutation(httpd_req_t *req) {
+  auto* instance = getInstance(req);
+  if (!requireDesfireAdmin(req, instance)) return ESP_OK;
+  if (instance->m_otaInProgress.load())
+    return sendJsonError(req, "OTA in progress", "409 Conflict");
+  char contentType[48]{};
+  if (httpd_req_get_hdr_value_str(req, "Content-Type", contentType, sizeof(contentType)) != ESP_OK ||
+      strcmp(contentType, "application/json") != 0)
+    return sendJsonError(req, "Expected application/json", "415 Unsupported Media Type");
+
+  struct SecretBody {
+    std::array<char, 513> bytes{};
+    ~SecretBody() { desfire::wipe(bytes.data(), bytes.size()); }
+  } body;
+  if (req->content_len == 0 || req->content_len >= body.bytes.size())
+    return sendJsonError(req, "Invalid request length", "413 Payload Too Large");
+  size_t received = 0;
+  while (received < req->content_len) {
+    const int n = httpd_req_recv(req, body.bytes.data() + received, req->content_len - received);
+    if (n <= 0) return sendJsonError(req, "Incomplete request");
+    received += static_cast<size_t>(n);
+  }
+  JsonGuard obj(cJSON_ParseWithLengthOpts(body.bytes.data(), received + 1, nullptr, true));
+  if (!obj || !cJSON_IsObject(obj.get()))
+    return sendJsonError(req, "Invalid request");
+  // cJSON allocates a separate copy of the input strings. Never echo keys,
+  // and wipe their parsed copies before the JSON tree is freed.
+  struct WipeKeys {
+    cJSON* root;
+    ~WipeKeys() {
+      cJSON* field = nullptr;
+      cJSON_ArrayForEach(field, root) {
+        if (field->string && strcmp(field->string, "key") == 0 && cJSON_IsString(field))
+          desfire::wipe(field->valuestring, strlen(field->valuestring));
+      }
+    }
+  } wipeKeys{obj.get()};
+  const auto value = [&](const char* name) { return cJSON_GetObjectItemCaseSensitive(obj.get(), name); };
+  const auto stringValue = [&](const char* name) -> std::string_view {
+    const char* text = cJSON_GetStringValue(value(name));
+    return text ? std::string_view(text) : std::string_view{};
+  };
+  const auto action = stringValue("action");
+  auto& manager = desfire::Manager::instance();
+  const char* error = nullptr;
+  if (action == "stage") {
+    if (instance->m_configManager.getConfig<espConfig::misc_config_t>().nfcReaderType != 0)
+      return sendJsonError(req, "DESFire enrollment currently requires PN532");
+    desfire::Credential card;
+    const auto label = stringValue("label");
+    const auto number = value("keyNo");
+    const auto persist = value("persistent");
+    if (!desfire::validLabel(label) ||
+        !desfire::decodeHex(stringValue("aid"), card.aid.data(), card.aid.size()) ||
+        !desfire::decodeHex(stringValue("key"), card.key.data(), card.key.size()) ||
+        !cJSON_IsNumber(number) || number->valuedouble != number->valueint ||
+        number->valueint < 0 || number->valueint > 13 || !cJSON_IsBool(persist))
+      return sendJsonError(req, "Invalid card name, AID, AES key, key number or storage option");
+    card.keyNo = static_cast<uint8_t>(number->valueint);
+    std::copy(label.begin(), label.end(), card.label.begin());
+    card.persistent = cJSON_IsTrue(persist);
+    if (card.persistent && !cJSON_IsTrue(value("acceptFlashRisk")))
+      return sendJsonError(req, "Persistent storage requires acknowledging physical key extraction risk");
+    error = manager.stage(card);
+  } else if (action == "cancel") {
+    manager.cancel();
+  } else if (action == "revoke") {
+    desfire::CardUid uid{};
+    if (!desfire::decodeHex(stringValue("uid"), uid.data(), uid.size()))
+      return sendJsonError(req, "Invalid card UID");
+    error = manager.revoke(uid);
+  } else {
+    return sendJsonError(req, "Unknown DESFire action");
+  }
+  if (error) return sendJsonError(req, error, "409 Conflict");
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_sendstr(req, "{\"success\":true}");
 }
 
 // ============================================================================

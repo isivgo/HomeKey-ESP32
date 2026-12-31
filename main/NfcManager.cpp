@@ -1,5 +1,6 @@
 #include "NfcManager.hpp"
 #include "DesfireProbe.hpp"
+#include "DesfireManager.hpp"
 #include "ReaderDataManager.hpp"
 #include "ddk/homekey/ProfileFactory.h"
 #include "ddk/session/AuthOutcome.h"
@@ -273,6 +274,7 @@ void NfcManager::pollingTask() {
              static_cast<unsigned int>(passiveTargetTimeoutMs));
 
     while (true) {
+        desfire::Manager::instance().expire();
         if (m_reconfigRequested.exchange(false, std::memory_order_acq_rel)) {
           ESP_LOGI(TAG, "ECP Frame update requested...");
           if (m_reader) {
@@ -353,12 +355,12 @@ void NfcManager::handleTagPresence(const std::vector<uint8_t>& uid, const std::a
     } else {
         ESP_LOGI(TAG, "Not a HomeKey tag, or failed to select applet.");
         ESP_LOGD(TAG, "Passive target UID: %s (%zu)", fmt::format("{:02X}", fmt::join(uid, "")).c_str(), uid.size());
-        // Experimental PN532-only, read-only DESFire identification.
-        // Never use version metadata for authorization, and preserve the
-        // existing generic event (including its original MQTT format).
+        // A probe is only a candidate selector, not authentication.
+        bool desfireCandidate = false;
         if (m_nfcReaderType == ReaderType::PN532 && (sak & 0x20)) {
             const auto probe = desfire::probeVersion(*m_reader, sak);
             if (probe.status == desfire::ProbeStatus::Candidate) {
+                desfireCandidate = true;
                 ESP_LOGI(TAG,
                          "DESFire candidate (UNVERIFIED): HW %02X.%02X, SW %02X.%02X, storage code %02X",
                          static_cast<unsigned>(probe.hardware[3]),
@@ -371,7 +373,12 @@ void NfcManager::handleTagPresence(const std::vector<uint8_t>& uid, const std::a
                          static_cast<unsigned>(probe.status));
             }
         }
-        handleGenericTag(uid, atqa, sak);
+        // Only the NFC task can access the reader. Registered/revoked
+        // selectors and enrollment attempts never fall through to legacy UID
+        // events. Apple HomeKey and all other ordinary tags remain unchanged.
+        const bool consumed = m_nfcReaderType == ReaderType::PN532 &&
+            desfire::Manager::instance().handle(*m_reader, uid, sak, desfireCandidate);
+        if (!consumed) handleGenericTag(uid, atqa, sak);
     }
 
     auto stopTime = std::chrono::high_resolution_clock::now();
