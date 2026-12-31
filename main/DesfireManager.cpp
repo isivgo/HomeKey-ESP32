@@ -8,6 +8,7 @@
 #include "esp_wifi.h"
 #include "bootloader_random.h"
 #include <algorithm>
+#include <ctime>
 #include <utility>
 
 namespace desfire {
@@ -58,7 +59,7 @@ bool Manager::initRng() {
     wifi_mode_t mode = WIFI_MODE_NULL;
     if (esp_wifi_get_mode(&mode) != ESP_ERR_WIFI_NOT_INIT) return false;
     mbedtls_ctr_drbg_init(&drbg_);
-    const unsigned char personalization[] = "HomeKey-ESP32 DESFire v0.9.6";
+    const unsigned char personalization[] = "HomeKey-ESP32 DESFire v0.9.7";
     bootloader_random_enable();
     seedWindow_ = true;
     const int result = mbedtls_ctr_drbg_seed(&drbg_, entropy, this,
@@ -113,6 +114,8 @@ void Manager::begin() {
 }
 
 void Manager::expireLocked(int64_t now) {
+    if (access_ && (now < access_->createdUs || now - access_->createdUs >= kAccessClaimUs))
+        access_.reset();
     if ((pending_ || provision_) && now >= deadline_) {
         provision_.reset();
         pending_.reset();
@@ -154,6 +157,7 @@ RegistryStatus Manager::snapshot() {
 
 void Manager::setEventSink(EventSink sink) {
     std::scoped_lock lock(mutex_);
+    access_.reset();
     eventSink_ = std::move(sink);
 }
 
@@ -161,21 +165,57 @@ const char* Manager::setMqttEnabled(bool enabled) {
     std::scoped_lock lock(mutex_);
     if (enabled && (provision_ || !storageReady_ || !rngReady_ || !eventSink_ || reviewRequired_))
         return "Secure authentication unavailable";
+    access_.reset();
     mqttEnabled_ = enabled;
     autoPaused_ = !enabled; // an explicit operator disable must not be undone by HA
     return nullptr;
 }
 
 void Manager::reportAccess(const Credential& credential, AccessReason reason) {
-    if (!mqttEnabled_ || !eventSink_) return;
-    // Serialize revocation, disable and event submission with the card check.
-    // The sink drops events if the broker is disconnected or transport is unsafe.
-    const AccessEvent event{credential.uid, std::string(credential.name()), reason};
+    access_.reset();
+    if (!mqttEnabled_ || !eventSink_ || !rngReady_ || !storageReady_ || reviewRequired_ || pending_ || provision_) return;
+    const auto now = static_cast<int64_t>(std::time(nullptr));
+    if (!clockReady(now)) return;
+    // Every result receives an unpredictable one-time identifier. The MQTT
+    // packet alone is not an authorization; HA must redeem it over HTTPS.
+    AccessEvent event{credential.uid, std::string(credential.name()), reason, {}, now};
+    if (mbedtls_ctr_drbg_random(&drbg_, event.id.data(), event.id.size()) != 0 || !validKey(event.id)) {
+        rngReady_ = mqttEnabled_ = false;
+        status_ = "Secure RNG unavailable; result not sent";
+        return;
+    }
+    const auto issuedUs = esp_timer_get_time();
     if (!eventSink_(event)) {
         status_ = reason == AccessReason::Verified
             ? "Card authenticated; MQTT event not sent"
             : "Card rejected; MQTT event not sent";
+        return;
     }
+    // Never queue a grant for reconnect or write an authorization token to flash.
+    // RAM-only test cards may publish inspection events but cannot redeem them.
+    if (vaultUnlocked_ && (!event.authenticated() || credential.persistent))
+        access_.emplace(PendingAccess{std::move(event), issuedUs});
+}
+
+std::optional<AccessEvent> Manager::claimAccess(const AccessId& id, const CardUid& uid) {
+    std::scoped_lock lock(mutex_);
+    expireLocked(esp_timer_get_time());
+    if (!access_ || !storageReady_ || !rngReady_ || !vaultUnlocked_ || !mqttEnabled_ ||
+        autoPaused_ || reviewRequired_ || pending_ || provision_) return std::nullopt;
+    uint8_t difference = 0;
+    for (size_t i=0;i<id.size();++i) difference |= id[i] ^ access_->event.id[i];
+    if (difference || uid != access_->event.uid) return std::nullopt;
+    // Re-check the active persistent record at the point of redemption. A
+    // revoked/replaced/locked record must not produce an old positive result.
+    if (access_->event.authenticated()) {
+        const auto* credential = registry_.find(uid);
+        if (!credential || credential->revoked || !credential->persistent || credential->name() != access_->event.label) {
+            access_.reset(); return std::nullopt;
+        }
+    }
+    auto result = std::move(access_->event);
+    access_.reset(); // consume BEFORE returning, even if the HTTP reply is lost
+    return result;
 }
 
 const char* Manager::stage(const Credential& c) {
@@ -185,6 +225,7 @@ const char* Manager::stage(const Credential& c) {
     if (pending_ || provision_) return "Enrollment already pending; cancel or wait for expiry";
     if (c.persistent && !vaultUnlocked_) return "Unlock or create encrypted vault first";
     if (!registry_.canStage(c)) return "Invalid, duplicate key or registry full";
+    access_.reset();
     pending_ = c;
     deadline_ = esp_timer_get_time() + kEnrollmentUs;
     status_ = "Waiting for a pre-personalized DESFire card";
@@ -198,6 +239,7 @@ const char* Manager::startProvision(std::string_view label) {
         return "Unlock and review vault; cancel existing enrollment first";
     if (!validLabel(label) || registry_.entries().size() >= kMaxCards)
         return "Invalid card name or no unused slot (16 records)";
+    access_.reset();
     provision_.emplace();
     auto& p = *provision_;
     if (mbedtls_ctr_drbg_random(&drbg_, p.id.data(), p.id.size()) != 0 || !validKey(p.id)) {
@@ -233,6 +275,7 @@ const char* Manager::confirmProvision(const CardUid& uid, const AesKey& id, cons
 
 void Manager::cancel() {
     std::scoped_lock lock(mutex_);
+    access_.reset();
     if (pending_ || provision_) {
         provision_.reset();
         pending_.reset();
@@ -318,6 +361,7 @@ const char* Manager::autoUnlockVault(const VaultKey& key) {
         for (size_t i=0;i<key.size();++i) difference |= key[i] ^ vaultKey_[i];
         if (difference || !storageReady_) return "Incorrect recovery key or unavailable vault";
     }
+    access_.reset();
     mqttEnabled_ = true;
     status_ = "Encrypted vault automatically unlocked; MQTT enabled";
     return nullptr;
@@ -345,6 +389,7 @@ const char* Manager::unlockVaultLocked(const VaultKey& key) {
 }
 
 void Manager::lockVaultLocked() {
+    access_.reset();
     provision_.reset();
     pending_.reset();
     deadline_ = 0;
@@ -428,6 +473,7 @@ const char* Manager::revoke(const CardUid& uid) {
     if (!storageReady_) return "Credential storage unavailable";
     // Do not allow another pending enrollment to turn a just-revoked card
     // into an active credential without deliberately starting a new session.
+    access_.reset();
     provision_.reset();
     pending_.reset();
     deadline_ = 0;
@@ -440,6 +486,7 @@ bool Manager::handle(INfcReader& reader, const std::vector<uint8_t>& bytes,
                      uint8_t sak, bool candidate, bool nativeCandidate) {
     std::scoped_lock lock(mutex_);
     expireLocked(esp_timer_get_time());
+    access_.reset(); // newest non-HomeKey scan supersedes any unclaimed result
     // HomeKey is processed before this method. While the native enrollment
     // is active, consume ISO-DEP scans, never emit access or generic UID events.
     if (provision_ && ((sak & 0x20) || bytes.size()==CardUid{}.size())) {
@@ -499,7 +546,15 @@ bool Manager::handle(INfcReader& reader, const std::vector<uint8_t>& bytes,
     // Known UID selectors are always consumed, even when their ISO-DEP
     // bit or diagnostic response is false. No fallback to generic UID.
     const bool enrollment = pending_ && (sak & 0x20) && (!known || known->revoked);
-    if (!known && !enrollment) return candidate; // unknown DESFire never enters legacy UID allowlist
+    if (!known && !enrollment) {
+        if (candidate && !pending_ && validUid(uid)) {
+            Credential unknown;
+            unknown.uid = uid;
+            status_ = "Unknown DESFire card rejected";
+            reportAccess(unknown, AccessReason::UnknownCard);
+        }
+        return candidate; // unknown DESFire never enters legacy UID allowlist
+    }
     // Never emit an access event while a provisioning window is active.
     if (pending_ && known && !known->revoked) return true;
     if (enrollment) {

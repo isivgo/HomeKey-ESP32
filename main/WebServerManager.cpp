@@ -621,6 +621,8 @@ esp_err_t WebServerManager::handleDesfireCards(httpd_req_t *req) {
   data.addBool("mqttVerifiedTransport", mqtt.verifiedTransport);
   data.addBool("clockReady", mqtt.clockReady);
   data.addString("mqttTopic", mqtt.topic.c_str());
+  data.addString("mqttReaderId", mqtt.readerId.c_str());
+  data.addNumber("eventSchema", desfire::kAccessSchema);
   data.addBool("supportedReader", instance->m_configManager.getConfig<espConfig::misc_config_t>().nfcReaderType == 0);
   data.addNumber("pendingSeconds", state.pendingSeconds);
   data.addNumber("provisionPhase", state.provisionPhase);
@@ -705,7 +707,32 @@ esp_err_t WebServerManager::handleDesfireMutation(httpd_req_t *req) {
   const auto action = stringValue("action");
   auto& manager = desfire::Manager::instance();
   const char* error = nullptr;
-  if (action == "provision_inspect" || action == "provision_confirm") {
+  if (action == "claim_access") {
+    desfire::AccessId id{};
+    desfire::CardUid uid{};
+    const auto mqtt = instance->m_mqttManager ? instance->m_mqttManager->desfireStatus() : MqttManager::DesfireStatus{};
+    if (instance->m_configManager.getConfig<espConfig::misc_config_t>().nfcReaderType != 0 ||
+        !mqtt.ready() || stringValue("readerId") != mqtt.readerId ||
+        !desfire::decodeHex(stringValue("eventId"), id.data(), id.size()) ||
+        !desfire::decodeHex(stringValue("uid"), uid.data(), uid.size()))
+      return sendJsonError(req, "Invalid or unavailable DESFire result", "409 Conflict");
+    const auto event = manager.claimAccess(id, uid);
+    if (!event) return sendJsonError(req, "Unknown, expired, superseded or consumed result", "409 Conflict");
+    auto result = JsonBuilder::object();
+    result.addNumber("schema", desfire::kAccessSchema);
+    result.addString("method", "desfire_ev2");
+    result.addString("readerId", mqtt.readerId.c_str());
+    result.addString("eventId", fmt::format("{:02X}", fmt::join(event->id, "")).c_str());
+    result.addString("uid", fmt::format("{:02X}", fmt::join(event->uid, "")).c_str());
+    result.addString("name", event->label.c_str());
+    result.addNumber("issuedAt", static_cast<double>(event->issuedAt));
+    result.addBool("authenticated", event->authenticated());
+    result.addString("reason", desfire::reasonName(event->reason));
+    const auto response = JsonBuilder::object().addBool("success", true)
+        .addItem("data", std::move(result).release()).toStringUnformatted();
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+  } else if (action == "provision_inspect" || action == "provision_confirm") {
     if (instance->m_configManager.getConfig<espConfig::misc_config_t>().nfcReaderType != 0)
       return sendJsonError(req, "Native DESFire personalization requires PN532");
     if (action == "provision_inspect") {

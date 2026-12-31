@@ -105,6 +105,49 @@ Bytes bytes(const Credential& c) { return Bytes(c.uid.begin(),c.uid.end()); }
 
 int main(int argc, char** argv) {
     auto& manager = Manager::instance();
+    if (argc>1 && std::string(argv[1])=="claim") {
+        manager.begin();
+        std::vector<AccessEvent> events;
+        bool sinkReady=true;
+        manager.setEventSink([&](const AccessEvent& event){events.push_back(event);return sinkReady;});
+        VaultKey vault{};for(size_t i=0;i<vault.size();++i)vault[i]=uint8_t(i+1);
+        assert(manager.createVault(vault,false)==nullptr && manager.autoUnlockVault(vault)==nullptr);
+        const auto card=makeCard(1,true), unknown=makeCard(2,true), volatileCard=makeCard(3);
+        Reader reader(card), unknownReader(unknown), ramReader(volatileCard);
+        assert(manager.stage(card)==nullptr && manager.handle(reader,bytes(card),0x20,true) && events.empty());
+        // Forged nonce cannot redeem a result before a real scan.
+        assert(!manager.claimAccess(AccessId{},card.uid));
+        auto tap=[&](){assert(manager.handle(reader,bytes(card),0x20,true));return events.back();};
+        auto event=tap();assert(event.authenticated() && event.issuedAt>=1704067200LL && validKey(event.id));
+        auto wrongId=event.id;wrongId[0]^=1;
+        assert(!manager.claimAccess(wrongId,event.uid));assert(!manager.claimAccess(event.id,unknown.uid));
+        auto claimed=manager.claimAccess(event.id,event.uid);
+        assert(claimed && claimed->authenticated() && claimed->label=="Test" && claimed->issuedAt==event.issuedAt);
+        assert(!manager.claimAccess(event.id,event.uid)); // replay, even after response loss
+        auto stale=tap();testClockUs+=kAccessClaimUs;
+        assert(!manager.claimAccess(stale.id,stale.uid));
+        auto earlier=tap(), latest=tap();assert(earlier.id!=latest.id);
+        assert(!manager.claimAccess(earlier.id,earlier.uid));assert(manager.claimAccess(latest.id,latest.uid));
+        event=tap();assert(manager.handle(unknownReader,bytes(unknown),0x20,true));
+        const auto unknownEvent=events.back();assert(unknownEvent.reason==AccessReason::UnknownCard && !unknownEvent.authenticated() && unknownReader.calls==0);
+        assert(!manager.claimAccess(event.id,event.uid));claimed=manager.claimAccess(unknownEvent.id,unknown.uid);
+        assert(claimed && !claimed->authenticated());assert(!manager.claimAccess(unknownEvent.id,unknown.uid));
+        reader.reject=true;event=tap();assert(!event.authenticated());claimed=manager.claimAccess(event.id,card.uid);assert(claimed&&!claimed->authenticated());reader.reject=false;
+        sinkReady=false;event=tap();assert(!manager.claimAccess(event.id,event.uid));sinkReady=true;
+        event=tap();assert(manager.setMqttEnabled(false)==nullptr);assert(!manager.claimAccess(event.id,event.uid));
+        assert(manager.setMqttEnabled(true)==nullptr);assert(!manager.claimAccess(event.id,event.uid));
+        event=tap();manager.lockVault();assert(!manager.claimAccess(event.id,event.uid));
+        assert(manager.unlockVault(vault)==nullptr && manager.setMqttEnabled(true)==nullptr);
+        assert(!manager.claimAccess(event.id,event.uid));
+        event=tap();assert(manager.stage(volatileCard)==nullptr);assert(!manager.claimAccess(event.id,event.uid));
+        assert(manager.handle(ramReader,bytes(volatileCard),0x20,true));
+        assert(manager.handle(ramReader,bytes(volatileCard),0x20,true));event=events.back();assert(event.authenticated());assert(!manager.claimAccess(event.id,event.uid));
+        event=tap();assert(manager.startProvision("Owned new card")==nullptr);assert(!manager.claimAccess(event.id,event.uid));manager.cancel();
+        event=tap();assert(manager.revoke(card.uid)==nullptr);assert(!manager.claimAccess(event.id,event.uid));
+        event=tap();assert(event.reason==AccessReason::Revoked);claimed=manager.claimAccess(event.id,event.uid);assert(claimed&&!claimed->authenticated());
+        std::cout<<"One-time HTTPS access claim: valid, forged, replay, expiry, supersession, unknown, denied, publish failure, lock, revocation and RAM-only rejection passed\n";
+        return 0;
+    }
     if (argc>1 && std::string(argv[1])=="provision") {
         manager.begin();
         VaultKey vault{};for(size_t i=0;i<vault.size();++i)vault[i]=uint8_t(i+1);

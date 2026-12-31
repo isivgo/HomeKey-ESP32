@@ -50,6 +50,9 @@ public:
     void setEventSink(EventSink sink);
     // Session-only opt-in: HA may securely re-arm after reboot.
     const char* setMqttEnabled(bool enabled);
+    // One-time redemption over authenticated HTTPS. Never opens a lock.
+    // In-memory only, expires by monotonic clock, newest tap supersedes old.
+    std::optional<AccessEvent> claimAccess(const AccessId& id, const CardUid& uid);
     const char* createVault(const VaultKey& key, bool acceptLegacyRisk);
     const char* unlockVault(const VaultKey& key);
     const char* autoUnlockVault(const VaultKey& key);
@@ -78,6 +81,11 @@ private:
 
     std::mutex mutex_;
     Registry registry_;
+    struct PendingAccess {
+        AccessEvent event;
+        int64_t createdUs;
+    };
+    std::optional<PendingAccess> access_;
     std::optional<Credential> pending_;
     struct ProvisionState {
         unsigned phase = 1;

@@ -7,11 +7,16 @@
 namespace desfire {
 
 // This is an authentication result, not a local lock command.
-enum class AccessReason { Verified, Revoked, InvalidTag, Unavailable, Failed };
+inline constexpr int kAccessSchema = 2;
+inline constexpr int64_t kAccessClaimUs = 5LL * 1000000;
+using AccessId = std::array<uint8_t,16>;
+enum class AccessReason { Verified, Revoked, InvalidTag, Unavailable, Failed, UnknownCard };
 struct AccessEvent {
     CardUid uid;
     std::string label;
     AccessReason reason;
+    AccessId id{};
+    int64_t issuedAt = 0;
     bool authenticated() const { return reason == AccessReason::Verified; }
 };
 inline const char* reasonName(AccessReason reason) {
@@ -20,6 +25,7 @@ inline const char* reasonName(AccessReason reason) {
         case AccessReason::Revoked: return "revoked";
         case AccessReason::InvalidTag: return "invalid_tag";
         case AccessReason::Unavailable: return "unavailable";
+        case AccessReason::UnknownCard: return "unknown_card";
         default: return "authentication_failed";
     }
 }

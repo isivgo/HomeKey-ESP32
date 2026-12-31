@@ -51,7 +51,8 @@ public:
         bool verifiedTransport = false;
         bool connected = false;
         bool clockReady = false;
-        bool ready() const { return verifiedTransport && connected && clockReady && !topic.empty(); }
+        std::string readerId;
+        bool ready() const { return verifiedTransport && connected && clockReady && !topic.empty() && !readerId.empty(); }
     };
     DesfireStatus desfireStatus() const;
     bool publishDesfireAccess(const desfire::AccessEvent& event);

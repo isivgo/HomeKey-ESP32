@@ -736,7 +736,7 @@ MqttManager::DesfireStatus MqttManager::desfireStatus() const {
     std::scoped_lock lock(m_desfireMutex);
     return {m_desfireTopic, m_desfireVerifiedTransport,
             m_client != nullptr && m_isConnected.load(),
-            desfire::clockReady(std::time(nullptr))};
+            desfire::clockReady(std::time(nullptr)), deviceID};
 }
 
 bool MqttManager::publishDesfireAccess(const desfire::AccessEvent& event) {
@@ -744,18 +744,17 @@ bool MqttManager::publishDesfireAccess(const desfire::AccessEvent& event) {
     std::unique_lock lock(m_desfireMutex, std::try_to_lock);
     if (!lock.owns_lock() || !m_client || !m_isConnected.load() ||
         !m_desfireVerifiedTransport || m_desfireTopic.empty()) return false;
-    const auto now = std::time(nullptr);
-    if (!desfire::clockReady(now)) return false;
+    if (!desfire::clockReady(std::time(nullptr)) || !desfire::clockReady(event.issuedAt) || deviceID.empty()) return false;
     const auto payload = JsonBuilder::object()
-        .addNumber("schema", 1)
+        .addNumber("schema", desfire::kAccessSchema)
         .addString("method", "desfire_ev2")
         .addString("uid", fmt::format("{:02X}", fmt::join(event.uid, "")))
         .addString("name", event.label)
         .addString("readerId", deviceID)
         .addBool("authenticated", event.authenticated())
         .addString("reason", desfire::reasonName(event.reason))
-        .addNumber("issuedAt", static_cast<double>(now))
-        .addString("eventId", fmt::format("{}-{}", static_cast<int64_t>(now), esp_timer_get_time()))
+        .addNumber("issuedAt", static_cast<double>(event.issuedAt))
+        .addString("eventId", fmt::format("{:02X}", fmt::join(event.id, "")))
         .toStringUnformatted();
     // QoS 0, retain=false, no outbox/retry for time-sensitive access events.
     return esp_mqtt_client_publish(m_client, m_desfireTopic.c_str(), payload.c_str(),

@@ -1,0 +1,151 @@
+# Home Assistant package for 0.9.7 schema 2. Install alongside the 0.9.5
+# recovery package, not instead of it. Initially the helper is OFF. Do not
+# turn it on until the physical reader/relay tests have passed.
+# This package contains no history/logbook actions and never sends MQTT lock
+# commands. Actual opening is a HA decision after a one-time reader claim.
+input_boolean:
+  puerta_calle_desfire_apertura:
+    name: Puerta Calle - NFC DESFire - Permitir apertura
+    icon: mdi:shield-key
+    # No initial: HA restores the previous state; first creation defaults off.
+
+rest_command:
+  puerta_calle_desfire_validar_evento:
+    url: !secret puerta_calle_desfire_api_url
+    method: POST
+    username: !secret puerta_calle_desfire_web_user
+    password: !secret puerta_calle_desfire_web_password
+    authentication: basic
+    verify_ssl: true
+    timeout: 3
+    content_type: application/json
+    headers:
+      X-Desfire-Admin: "1"
+    payload: >-
+      {{ {'action': 'claim_access', 'eventId': event_id, 'uid': uid,
+          'readerId': reader_id} | to_json }}
+
+automation:
+  - id: puerta_calle_desfire_control_acceso_v2
+    alias: Puerta Calle - NFC DESFire - Control de acceso
+    description: >-
+      Confirma en el lector un resultado AES de un solo uso, aplica la lista
+      de autorizados de HA y acciona el relé y el display solamente si procede.
+    mode: queued
+    max: 6
+    max_exceeded: silent
+    trace:
+      stored_traces: 0
+    triggers:
+      - trigger: mqtt
+        topic: !secret puerta_calle_desfire_auth_topic
+        qos: 0
+    actions:
+      - variables:
+          evento: >-
+            {{ trigger.payload_json if trigger is defined and trigger.platform == 'mqtt'
+               and trigger.payload_json is defined else {} }}
+          lector_esperado: !secret puerta_calle_desfire_reader_id
+          autorizados: !secret puerta_calle_desfire_autorizados
+          rele: !secret puerta_calle_desfire_rele
+      # Validate inside the queued sequence, not only when the trigger arrives.
+      # An MQTT message is a notification, NOT sufficient to open the door.
+      - condition: template
+        value_template: >-
+          {% set p = evento %}
+          {% if p is mapping %}
+            {% set uid = p.get('uid') %}
+            {% set ident = p.get('eventId') %}
+            {% set ts = p.get('issuedAt') %}
+            {% set auth = p.get('authenticated') %}
+            {% set reason = p.get('reason') %}
+            {{ p.get('schema') == 2 and p.get('method') == 'desfire_ev2'
+               and lector_esperado is string and lector_esperado | length > 0
+               and p.get('readerId') == lector_esperado
+               and uid is string and uid | length == 14 and uid | regex_match('^[0-9A-F]{14}$')
+               and ident is string and ident | length == 32 and ident | regex_match('^[0-9A-F]{32}$')
+               and ts is number and ts is not boolean and -1 <= as_timestamp(now()) - ts <= 5
+               and auth is boolean
+               and ((auth and reason == 'verified') or
+                    (not auth and reason in ['revoked','invalid_tag','unavailable','authentication_failed','unknown_card'])) }}
+          {% else %}
+            false
+          {% endif %}
+      - action: rest_command.puerta_calle_desfire_validar_evento
+        data:
+          event_id: "{{ evento.eventId }}"
+          uid: "{{ evento.uid }}"
+          reader_id: "{{ lector_esperado }}"
+        response_variable: respuesta
+        continue_on_error: true
+      # Authoritative single-use HTTPS reply. Reject network errors, consumed
+      # tokens, mismatched data, old timestamps and all malformed responses.
+      - condition: template
+        value_template: >-
+          {% set r = respuesta | default({}) %}
+          {% set c = r.get('content') if r is mapping else none %}
+          {% set d = c.get('data') if c is mapping else none %}
+          {% if d is mapping and evento is mapping %}
+            {% set ts = d.get('issuedAt') %}
+            {{ r.get('status') == 200 and c.get('success') is sameas true
+               and d.get('schema') == 2 and d.get('method') == 'desfire_ev2'
+               and d.get('readerId') == lector_esperado
+               and d.get('eventId') == evento.get('eventId')
+               and d.get('uid') == evento.get('uid')
+               and d.get('authenticated') is boolean
+               and d.get('authenticated') == evento.get('authenticated')
+               and d.get('reason') == evento.get('reason')
+               and ts is number and ts is not boolean and ts == evento.get('issuedAt')
+               and -1 <= as_timestamp(now()) - ts <= 5 }}
+          {% else %}
+            false
+          {% endif %}
+      - variables:
+          confirmado: "{{ respuesta.content.data }}"
+          decision: >-
+            {%- set valor = autorizados.get(evento.uid, '') if autorizados is mapping else '' -%}
+            {%- set nombre = valor | trim if valor is string and 0 < valor | trim | length <= 40 else '' -%}
+            {{ {'nombre': nombre, 'permitido': evento.authenticated is sameas true and nombre | length > 0} }}
+      - choose:
+          # Test mode never changes the lock or the TFT. One replaceable
+          # diagnostic notification, no access history.
+          - conditions:
+              - condition: template
+                value_template: "{{ not is_state('input_boolean.puerta_calle_desfire_apertura', 'on') }}"
+            sequence:
+              - action: persistent_notification.create
+                data:
+                  notification_id: puerta_calle_desfire_prueba
+                  title: Puerta Calle - Prueba DESFire
+                  message: >-
+                    {{ 'Autorizado por HA' if decision.permitido is sameas true
+                       else 'Denegado por HA' }}. UID {{ confirmado.uid }}.
+                    Modo de prueba: no se ha accionado la puerta ni el display.
+          - conditions:
+              - condition: template
+                value_template: "{{ decision.permitido is sameas true }}"
+            sequence:
+              # Recheck at actuation; never extend an existing relay pulse.
+              # A switch command is not physical door-open confirmation.
+              - condition: template
+                value_template: >-
+                  {{ is_state('input_boolean.puerta_calle_desfire_apertura', 'on')
+                     and rele is string and rele | regex_match('^switch[.][a-z0-9_]+$')
+                     and is_state(rele, 'off')
+                     and -1 <= as_timestamp(now()) - confirmado.issuedAt <= 5 }}
+              - action: switch.turn_on
+                target:
+                  entity_id: "{{ rele }}"
+              # If the relay action raises an error, execution stops before
+              # the welcome. Display failure cannot repeat the relay pulse.
+              - action: esphome.acceso_display_mostrar_homekey
+                data:
+                  nombre: "{{ decision.nombre }}"
+                continue_on_error: true
+        default:
+          - condition: template
+            value_template: >-
+              {{ is_state('input_boolean.puerta_calle_desfire_apertura', 'on')
+                 and -1 <= as_timestamp(now()) - confirmado.issuedAt <= 5 }}
+          - action: esphome.acceso_display_mostrar_denegado
+            continue_on_error: true

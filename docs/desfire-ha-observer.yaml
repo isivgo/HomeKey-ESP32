@@ -1,4 +1,5 @@
-# Experimental observer: does NOT unlock any door.
+# HISTORICAL schema-1 observer for v0.9.4–0.9.6. Does NOT unlock any door.
+# For v0.9.7+ use desfire-ha-access-package.yaml in its default test mode.
 # Replace the MQTT topic and reader ID with the values from your reader.
 # Require validated TLS, dedicated broker account and exact-topic ACL first.
 alias: Puerta Calle - NFC DESFire - Verificar eventos

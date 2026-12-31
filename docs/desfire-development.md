@@ -1,4 +1,17 @@
-# External NFC credentials — 0.9.6-desfire-dev.1
+# External NFC credentials — 0.9.7-desfire-dev.1
+
+## 0.9.7: Home Assistant-controlled access with one-time verification
+
+Schema 2 MQTT events are notifications only. The reader issues a random
+one-time identifier for each published result, held for at most five seconds
+in RAM. HA must redeem it over authenticated HTTPS; a replay, old/forged result,
+locked vault or revoked credential cannot yield a positive redemption.
+The [HA access package](desfire-ha-access-package.yaml) independently authorizes
+known UIDs after AES verification, with welcome/denied TFT actions and an
+initially disabled, restorable permission helper. See [integration guide](desfire-ha-access.md)
+for configuration, test mode, and bench checks. Schema-1 observer is obsolete
+for this firmware. The automatic 0.9.5 HA recovery remains unchanged.
+No actual door, HomeKey pairing, or firmware on the installed reader is changed.
 
 ## 0.9.6: native card personalization (experimental, bench only)
 
@@ -326,6 +339,7 @@ not erase the working reader. Validate with the original PN532 and W5500 wiring.
   ACLs/TLS and HA observation implemented; physical integration remains to be tested.
 - 0.9.5: encrypted vault, authenticated HA automatic recovery, encrypted backup, controlled migration and separate blank-card utility implemented; physical provisioning and end-to-end testing remain open.
 - 0.9.6: experimental native PN532 blank-card personalization, separate inspection and confirmation, private recovery file, AES verification, encrypted registry commit; host tests implemented. Physical tests are mandatory.
+- 0.9.7: one-time HTTPS redemption of schema-2 MQTT results, HA allowlist, momentary relay and TFT integration, test-mode helper and replay/freshness checks. Live HA and physical regression tests remain mandatory.
 - 1.0.0: stable only after verification.
 
 No irreversible eFuse or flash encryption changes are made in this milestone.

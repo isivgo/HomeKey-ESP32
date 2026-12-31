@@ -61,9 +61,11 @@ jobs:
           /tmp/desfire_manager_test legacy
           /tmp/desfire_manager_test review
           /tmp/desfire_manager_test provision
+          /tmp/desfire_manager_test claim
           cc -std=c11 -Wall -Wextra -Werror tools/desfire-provision.c -o /tmp/desfire-provision $(pkg-config --cflags --libs libfreefare libnfc openssl)
           /tmp/desfire-provision || test "$?" -eq 2
           /usr/bin/python3 tests/desfire_ha_recovery_test.py
+          /usr/bin/python3 tests/desfire_ha_access_test.py
 
       - name: Test embedded DESFire administration page
         run: node tests/desfire_admin_page_test.mjs

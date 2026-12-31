@@ -69,7 +69,8 @@ button{border:1px solid var(--line);background:var(--panel);color:var(--ink);fon
 <h2>Home Assistant / MQTT</h2>
 <p id="mqttStatus" class="muted">Loading…</p>
 <p id="mqttTopic" class="muted"></p>
-<p class="muted">Requires MQTT TLS with a trusted CA, hostname validation, broker credentials, topic ACL and synchronized clock. Disabled at boot until automatic Home Assistant recovery or explicit administrator enable. Events are never retained or queued for reconnect.</p>
+<p id="mqttReader" class="muted"></p>
+<p class="muted">Requires MQTT TLS with a trusted CA, hostname validation, broker credentials, topic ACL and synchronized clock. Disabled at boot until automatic Home Assistant recovery or explicit administrator enable. Events are never retained or queued for reconnect. Schema 2 results must be redeemed once over authenticated HTTPS within 5 seconds; use the matching Home Assistant access package. MQTT alone must never open the door.</p>
 <label class="check"><input id="acceptBrokerRisk" type="checkbox">I have secured the broker topic and configured the recipient to reject stale authentication events.</label>
 <button id="enableMqtt" type="button" class="primary">Enable events until reboot</button>
 <button id="disableMqtt" type="button">Disable events</button>
@@ -181,7 +182,7 @@ function render(){
   if(!state){
     text('status','Card registry unavailable');
     text('details','');
-    text('mqttStatus','Unavailable');text('mqttTopic','');
+    text('mqttStatus','Unavailable');text('mqttTopic','');text('mqttReader','');
     cards.append(node('p','No registry data available.','muted'));
     byId('key').value='';
     setButtons();
@@ -190,6 +191,7 @@ function render(){
   text('status',state.status);
   text('mqttStatus',(state.mqttEnabled?'Enabled for this boot':'Disabled')+' · '+(state.mqttReady?'Secure connection ready':(!state.mqttVerifiedTransport?'Verified TLS and valid broker credentials required':!state.mqttConnected?'Broker disconnected':!state.clockReady?'Clock not synchronized':'Invalid or conflicting topic')));
   text('mqttTopic',state.mqttTopic?'Topic: '+state.mqttTopic:'No valid topic');
+  text('mqttReader',state.mqttReaderId?'Reader ID: '+state.mqttReaderId+' · Event schema: '+state.eventSchema:'Reader ID unavailable');
   text('details','Storage: '+(state.storageReady?'ready':'unavailable')+' · Secure RNG: '+(state.rngReady?'ready':'unavailable')+' · '+(state.supportedReader?'PN532':'Unsupported reader'));
   text('countdown',phase===1?'Inspect a blank card within '+state.pendingSeconds+' s.':phase===2?'Confirm within '+state.pendingSeconds+' s; no writes yet.':phase===3?'Write window: '+state.pendingSeconds+' s. One attempt only.':'Present the prepared card within '+state.pendingSeconds+' s. One authentication attempt; remove it afterward.');
   if(!state.cards.length)cards.append(node('p','No cards registered.','muted'));
