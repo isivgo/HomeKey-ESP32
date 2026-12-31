@@ -1,4 +1,5 @@
 #include "NfcManager.hpp"
+#include "DesfireProbe.hpp"
 #include "ReaderDataManager.hpp"
 #include "ddk/homekey/ProfileFactory.h"
 #include "ddk/session/AuthOutcome.h"
@@ -352,6 +353,24 @@ void NfcManager::handleTagPresence(const std::vector<uint8_t>& uid, const std::a
     } else {
         ESP_LOGI(TAG, "Not a HomeKey tag, or failed to select applet.");
         ESP_LOGD(TAG, "Passive target UID: %s (%zu)", fmt::format("{:02X}", fmt::join(uid, "")).c_str(), uid.size());
+        // Experimental PN532-only, read-only DESFire identification.
+        // Never use version metadata for authorization, and preserve the
+        // existing generic event (including its original MQTT format).
+        if (m_nfcReaderType == ReaderType::PN532 && (sak & 0x20)) {
+            const auto probe = desfire::probeVersion(*m_reader, sak);
+            if (probe.status == desfire::ProbeStatus::Candidate) {
+                ESP_LOGI(TAG,
+                         "DESFire candidate (UNVERIFIED): HW %02X.%02X, SW %02X.%02X, storage code %02X",
+                         static_cast<unsigned>(probe.hardware[3]),
+                         static_cast<unsigned>(probe.hardware[4]),
+                         static_cast<unsigned>(probe.software[3]),
+                         static_cast<unsigned>(probe.software[4]),
+                         static_cast<unsigned>(probe.hardware[5]));
+            } else {
+                ESP_LOGD(TAG, "DESFire diagnostic result: %u (no authorization)",
+                         static_cast<unsigned>(probe.status));
+            }
+        }
         handleGenericTag(uid, atqa, sak);
     }
 
