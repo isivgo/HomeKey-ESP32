@@ -1,0 +1,128 @@
+name: DESFire ESP32-S3 development
+
+on:
+  push:
+    branches:
+      - feature/desfire-v0.9
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desfire-esp32s3-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Tests and ESP32-S3 unencrypted firmware
+    # Prevent manual dispatch against the stable or upstream branch.
+    if: github.ref == 'refs/heads/feature/desfire-v0.9'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout pinned project and submodules
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Run DESFire host tests
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror -I main/include \
+            main/DesfireProbe.cpp tests/desfire_probe_test.cpp -o /tmp/desfire_probe_test
+          /tmp/desfire_probe_test
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      # Use the same UI build as upstream v0.9. Its lockfile is data/bun.lock.
+      - name: Restore Bun download cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-desfire-bun-${{ hashFiles('data/bun.lock', 'data/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-desfire-bun-
+
+      - name: Build web interface
+        working-directory: data
+        run: |
+          bun install
+          bun run build
+          find dist -type f -regex '.*\.\(html\|css\|br\|js\|json\.gz\)' -delete
+
+      # Cache compiler objects only; do not reuse sdkconfig, partitions, or
+      # firmware outputs across builds or encrypted/unencrypted variants.
+      - name: Restore compiler cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.ccache
+          key: ${{ runner.os }}-desfire-esp32s3-idf-v5.5.5-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-desfire-esp32s3-idf-v5.5.5-
+
+      - name: Prepare Docker build directories
+        run: |
+          mkdir -p build managed_components "$HOME/.ccache"
+          sudo chown -R 1000:1000 build managed_components "$HOME/.ccache"
+
+      - name: Build original unencrypted layout with ESP-IDF 5.5.5
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.5.5
+          target: esp32s3
+          path: '.'
+          extra_docker_args: >-
+            -v ${{ github.workspace }}/build:/project/build
+            -v ${{ github.workspace }}/managed_components:/project/managed_components
+            -v $HOME/.ccache:/root/.ccache
+            -e CCACHE_DIR=/root/.ccache
+          command: CI=true idf.py --ccache merge-bin
+
+      - name: Restore ownership
+        if: always()
+        run: |
+          for dir in build managed_components "$HOME/.ccache"; do
+            if test -d "$dir"; then
+              sudo chown -R "$(id -u):$(id -g)" "$dir"
+            fi
+          done
+
+      - name: Verify target and package experimental binaries
+        run: |
+          set -euo pipefail
+          grep -qx 'CONFIG_IDF_TARGET="esp32s3"' sdkconfig
+          grep -qx 'CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y' sdkconfig
+          if grep -Eq '^CONFIG_(SECURE_FLASH_ENC_ENABLED|SECURE_BOOT|SECURE_BOOT_V2_ENABLED)=y$' sdkconfig; then
+            echo "::error::Unexpected secure boot or flash encryption setting"
+            exit 1
+          fi
+          test -s build/HomeKey-ESP32.bin
+          test -s build/merged-binary.bin
+          mkdir -p firmware
+          cp build/HomeKey-ESP32.bin firmware/esp32s3.firmware.ota.bin
+          cp build/merged-binary.bin firmware/esp32s3.firmware.factory.bin
+          if test -s build/spiffs.bin; then
+            cp build/spiffs.bin firmware/littlefs.bin
+          fi
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "target=esp32s3"
+            echo "idf=v5.5.5"
+            echo "flash_layout=4MB upstream with_ota.csv"
+            echo "flash_encryption=disabled"
+            echo "distribution=experimental; bench test only"
+          } > firmware/BUILD.txt
+          (cd firmware && sha256sum *.bin > SHA256SUMS.txt)
+
+      - name: Upload firmware for bench testing
+        uses: actions/upload-artifact@v7
+        with:
+          name: desfire-esp32s3-dev-${{ github.run_number }}-${{ github.run_attempt }}
+          path: firmware/
+          if-no-files-found: error
+          retention-days: 30

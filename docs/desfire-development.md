@@ -67,3 +67,26 @@ not erase the working reader. Validate with the original PN532 and W5500 wiring.
 - 1.0.0: stable only after verification.
 
 No irreversible eFuse or flash encryption changes are made in this milestone.
+
+## Development build automation
+
+The independent workflow `.github/workflows/desfire-esp32s3.yml` runs on pushes
+to `feature/desfire-v0.9`. It runs the host-side checks before building the
+original web UI and unencrypted ESP32-S3 firmware using ESP-IDF v5.5.5, the
+same SDK/partition layout as upstream v0.9. It does not publish releases,
+move tags, or run the encrypted build. It does not modify the stable branch.
+
+After a successful run, use its Actions artifact to obtain:
+- `esp32s3.firmware.ota.bin` (application only).
+- `esp32s3.firmware.factory.bin` (merged image, including partitions and UI).
+- `littlefs.bin` (if emitted separately by the build).
+- `BUILD.txt` and `SHA256SUMS.txt` for identification and verification.
+
+These are experimental bench-test images. A factory image may overwrite
+configuration and pairing information. Use a spare device for testing, and
+do not assume that application-only OTA also updates the web UI partition.
+
+If Actions are disabled in the fork, enable them in GitHub before expecting a
+run. GitHub may also require the workflow to exist on the default branch in
+order to offer manual dispatch; a new push to the development branch is the
+normal trigger for this workflow.
