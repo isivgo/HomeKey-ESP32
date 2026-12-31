@@ -364,8 +364,7 @@ BaseType_t task;
 void WebServerManager::end() {
   ESP_LOGI(TAG, "Ending WebServerManager...");
   m_httpsActive = false;
-  desfire::Manager::instance().cancel();
-  desfire::Manager::instance().setMqttEnabled(false);
+  desfire::Manager::instance().lockVault(false);
 
   if(!m_isInitialized) return;
 
@@ -525,6 +524,7 @@ void WebServerManager::setupRoutes() {
       {"/desfire-admin", HTTP_GET, handleDesfireAdminPage, this},
       {"/desfire/cards", HTTP_GET, handleDesfireCards, this},
       {"/desfire/cards", HTTP_POST, handleDesfireMutation, this},
+      {"/desfire/backup", HTTP_GET, handleDesfireBackup, this},
 
       // Catch-all (must be last)
       {"/*", HTTP_GET, handleRootOrHash, this}};
@@ -610,6 +610,11 @@ esp_err_t WebServerManager::handleDesfireCards(httpd_req_t *req) {
   data.addBool("storageReady", state.storageReady);
   data.addBool("rngReady", state.rngReady);
   data.addBool("mqttEnabled", state.mqttEnabled);
+  data.addBool("vaultExists", state.vaultExists);
+  data.addBool("vaultUnlocked", state.vaultUnlocked);
+  data.addBool("legacyPresent", state.legacyPresent);
+  data.addBool("autoPaused", state.autoPaused);
+  data.addBool("reviewRequired", state.reviewRequired);
   const auto mqtt = instance->m_mqttManager ? instance->m_mqttManager->desfireStatus() : MqttManager::DesfireStatus{};
   data.addBool("mqttReady", mqtt.ready());
   data.addBool("mqttConnected", mqtt.connected);
@@ -638,6 +643,17 @@ esp_err_t WebServerManager::handleDesfireCards(httpd_req_t *req) {
   return httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
 }
 
+esp_err_t WebServerManager::handleDesfireBackup(httpd_req_t *req) {
+  auto* instance = getInstance(req);
+  if (!requireDesfireAdmin(req, instance)) return ESP_OK;
+  const auto backup = desfire::Manager::instance().backupVault();
+  if (backup.empty()) return sendJsonError(req, "No encrypted vault backup available", "404 Not Found");
+  httpd_resp_set_type(req, "application/octet-stream");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=desfire-vault.dfv");
+  return httpd_resp_send(req, reinterpret_cast<const char*>(backup.data()), backup.size());
+}
+
 esp_err_t WebServerManager::handleDesfireMutation(httpd_req_t *req) {
   auto* instance = getInstance(req);
   if (!requireDesfireAdmin(req, instance)) return ESP_OK;
@@ -648,12 +664,12 @@ esp_err_t WebServerManager::handleDesfireMutation(httpd_req_t *req) {
       strcmp(contentType, "application/json") != 0)
     return sendJsonError(req, "Expected application/json", "415 Unsupported Media Type");
 
-  struct SecretBody {
-    std::array<char, 513> bytes{};
-    ~SecretBody() { desfire::wipe(bytes.data(), bytes.size()); }
-  } body;
-  if (req->content_len == 0 || req->content_len >= body.bytes.size())
+  if (req->content_len == 0 || req->content_len > 4608)
     return sendJsonError(req, "Invalid request length", "413 Payload Too Large");
+  struct SecretBody {
+    std::vector<char> bytes;
+    ~SecretBody() { desfire::wipe(bytes.data(), bytes.size()); }
+  } body{std::vector<char>(req->content_len + 1)};
   size_t received = 0;
   while (received < req->content_len) {
     const int n = httpd_req_recv(req, body.bytes.data() + received, req->content_len - received);
@@ -700,8 +716,45 @@ esp_err_t WebServerManager::handleDesfireMutation(httpd_req_t *req) {
     std::copy(label.begin(), label.end(), card.label.begin());
     card.persistent = cJSON_IsTrue(persist);
     if (card.persistent && !cJSON_IsTrue(value("acceptFlashRisk")))
-      return sendJsonError(req, "Persistent storage requires acknowledging physical key extraction risk");
+      return sendJsonError(req, "Confirm vault recovery and physical-access limitations");
     error = manager.stage(card);
+  } else if (action == "vault_create" || action == "vault_unlock" || action == "vault_restore" || action == "vault_auto") {
+    struct SecretKey {
+      desfire::VaultKey key{};
+      ~SecretKey() { desfire::wipe(key.data(), key.size()); }
+    } secret;
+    if (!desfire::decodeHex(stringValue("key"), secret.key.data(), secret.key.size()) ||
+        !desfire::validVaultKey(secret.key))
+      return sendJsonError(req, "A random 256-bit recovery key is required");
+    if (action == "vault_create") {
+      if (!cJSON_IsTrue(value("savedRecoveryKey")))
+        return sendJsonError(req, "Save the recovery key offline first");
+      error = manager.createVault(secret.key, cJSON_IsTrue(value("acceptLegacyRisk")));
+    } else if (action == "vault_unlock") {
+      error = manager.unlockVault(secret.key);
+    } else if (action == "vault_auto") {
+      if (!cJSON_IsTrue(value("acceptBrokerRisk")) ||
+          instance->m_configManager.getConfig<espConfig::misc_config_t>().nfcReaderType != 0 ||
+          !instance->m_mqttManager || !instance->m_mqttManager->desfireStatus().ready())
+        return sendJsonError(req, "Verified MQTT TLS and registered reader required for auto recovery");
+      error = manager.autoUnlockVault(secret.key);
+    } else {
+      if (!cJSON_IsTrue(value("acceptRestoreRisk")))
+        return sendJsonError(req, "Confirm latest backup and revoked-card review");
+      const auto encoded = stringValue("backup");
+      if (encoded.size() < 2*(desfire::kVaultOverhead+2) ||
+          encoded.size() > 2*desfire::kMaxVaultBytes || (encoded.size() % 2))
+        return sendJsonError(req, "Invalid encrypted backup length");
+      std::vector<uint8_t> envelope(encoded.size()/2);
+      if (!desfire::decodeHex(encoded, envelope.data(), envelope.size()))
+        return sendJsonError(req, "Invalid encrypted backup");
+      error = manager.restoreVault(secret.key, envelope);
+    }
+  } else if (action == "vault_review") {
+    if (!cJSON_IsTrue(value("reviewed"))) return sendJsonError(req, "Explicit credential review required");
+    error = manager.confirmRestoredVault();
+  } else if (action == "vault_lock") {
+    manager.lockVault();
   } else if (action == "mqtt") {
     auto enabled = value("enabled");
     if (!cJSON_IsBool(enabled)) return sendJsonError(req, "Invalid MQTT setting");
@@ -2550,6 +2603,7 @@ esp_err_t WebServerManager::handleOTAUpload(httpd_req_t *req) {
     return ESP_OK;
   }
 
+  desfire::Manager::instance().lockVault();
   char *type = strrchr(req->uri, '/');
   OTAUploadType uploadType = (type && strncmp(type + 1, "littlefs", 8) == 0)
                                  ? OTAUploadType::LITTLEFS

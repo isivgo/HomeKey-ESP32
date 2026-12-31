@@ -8,7 +8,7 @@ assert.ok(code,'embedded script exists');
 assert.ok(header.includes('id="enrollPanel" hidden'));
 assert.ok(!header.includes('<script src='));
 assert.ok(!header.includes('localStorage') && !header.includes('sessionStorage'));
-assert.ok(Buffer.byteLength(header)<16*1024,'admin page budget');
+assert.ok(Buffer.byteLength(header)<20*1024,'admin page budget');
 
 class Element {
   constructor(){this.textContent='';this.value='';this.checked=false;this.hidden=false;this.disabled=false;this.children=[];this.handlers={}}
@@ -19,7 +19,7 @@ class Element {
 function setup(protocol){
   const elements=new Map([...header.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],new Element()]));
   const requests=[];
-  const data={storageReady:true,rngReady:true,supportedReader:true,pendingSeconds:0,status:'Ready',mqttEnabled:false,mqttReady:true,mqttConnected:true,mqttVerifiedTransport:true,clockReady:true,mqttTopic:'ESP_test/desfire/auth',cards:[
+  const data={storageReady:true,rngReady:true,vaultExists:true,vaultUnlocked:true,legacyPresent:false,supportedReader:true,pendingSeconds:0,status:'Ready',mqttEnabled:false,mqttReady:true,mqttConnected:true,mqttVerifiedTransport:true,clockReady:true,mqttTopic:'ESP_test/desfire/auth',cards:[
     {uid:'04010203040506',label:'<b>Untrusted name</b>',persistent:false,revoked:false}
   ]};
   const context=vm.createContext({
@@ -79,4 +79,16 @@ assert.equal(elements.get('disableMqtt').disabled,false);
 elements.get('disableMqtt').handlers.click();
 await drain();
 assert.ok(requests.some(r=>r.options.method==='POST'&&JSON.parse(r.options.body).action==='mqtt'&&JSON.parse(r.options.body).enabled===false));
-console.log('Embedded DESFire admin page: HTTPS, enrollment and MQTT safety checks passed');
+secure.data.vaultUnlocked=false;secure.data.storageReady=false;secure.data.mqttEnabled=false;
+await vm.runInContext('refresh()',context);
+assert.equal(elements.get('enrollPanel').hidden,true);
+assert.equal(elements.get('enableMqtt').disabled,true);
+assert.equal(elements.get('unlockVault').disabled,true);
+elements.get('vaultKey').value='0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20';
+elements.get('vaultKey').handlers.input();
+assert.equal(elements.get('unlockVault').disabled,false);
+elements.get('unlockVault').handlers.click();
+await drain();
+assert.equal(elements.get('vaultKey').value,'');
+assert.ok(requests.some(r=>r.options.method==='POST'&&JSON.parse(r.options.body).action==='vault_unlock'));
+console.log('Embedded DESFire admin page: HTTPS, enrollment, vault and MQTT safety checks passed');

@@ -15,3 +15,12 @@ inline int mbedtls_ctr_drbg_seed(mbedtls_ctr_drbg_context* ctx,
     ctx->seeded = result == 0;
     return result;
 }
+// Deterministic UNIQUE test nonces only; never used in firmware.
+inline int mbedtls_ctr_drbg_random(void* arg, unsigned char* output, std::size_t length) {
+    auto* ctx=static_cast<mbedtls_ctr_drbg_context*>(arg);
+    static unsigned count=0;
+    if(!ctx->seeded)return -1;
+    ++count;
+    for(std::size_t i=0;i<length;++i) output[i]=static_cast<unsigned char>(count+i);
+    return 0;
+}

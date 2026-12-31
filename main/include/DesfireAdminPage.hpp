@@ -40,10 +40,36 @@ button{border:1px solid var(--line);background:var(--panel);color:var(--ink);fon
 <p id="error" class="message" role="alert"></p>
 </section>
 <section class="panel">
+<h2>Encrypted credential vault</h2>
+<p id="vaultStatus" class="muted"></p>
+<p class="muted">AES-256-GCM protects persistent DESFire keys on flash. The random recovery key is never saved on the ESP. Home Assistant can automatically unlock the vault and enable secure MQTT after reboot over authenticated HTTPS. Manual unlock is the recovery option; HomeKey remains independent. Save the key and the latest encrypted backup separately. Physical firmware tampering and rollback are not prevented.</p>
+<div id="vaultSecret" hidden>
+<label for="vaultKey">256-bit recovery key (64 hex)</label>
+<input id="vaultKey" type="password" maxlength="64" autocomplete="new-password" spellcheck="false">
+<button id="generateVault" type="button">Generate random key</button>
+<button id="showVault" type="button">Show / hide key</button>
+<label class="check" id="savedWrap"><input id="savedRecovery" type="checkbox">I saved the random key safely offline.</label>
+<label class="check" id="legacyWrap" hidden><input id="legacyRisk" type="checkbox">Migrate the previous registry. Old flash pages may retain plaintext keys; rotate them.</label>
+<button id="createVault" type="button" class="primary">Create vault</button>
+<button id="unlockVault" type="button" class="primary">Unlock vault</button>
+<label for="restoreFile">Restore latest encrypted backup (.dfv)</label>
+<input id="restoreFile" type="file" accept=".dfv,application/octet-stream">
+<label class="check"><input id="restoreRisk" type="checkbox">I will review revoked cards and access policy; an old backup can restore revoked credentials.</label>
+<button id="restoreVault" type="button">Restore backup (remains locked)</button>
+</div>
+<button id="lockVault" type="button">Lock vault</button>
+<button id="downloadVault" type="button">Download encrypted backup</button>
+<div id="reviewWrap" hidden>
+<p class="muted">Restored backup: unlock, review the card list and revoke obsolete cards before resuming automatic access.</p>
+<label class="check"><input id="reviewed" type="checkbox">I reviewed all restored credentials and revocations.</label>
+<button id="reviewVault" type="button">Confirm review</button>
+</div>
+</section>
+<section class="panel">
 <h2>Home Assistant / MQTT</h2>
 <p id="mqttStatus" class="muted">Loading…</p>
 <p id="mqttTopic" class="muted"></p>
-<p class="muted">Requires MQTT TLS with a trusted CA, hostname validation, broker credentials, topic ACL and synchronized clock. Disabled after every reboot or OTA. Events are never retained or queued for reconnect.</p>
+<p class="muted">Requires MQTT TLS with a trusted CA, hostname validation, broker credentials, topic ACL and synchronized clock. Disabled at boot until automatic Home Assistant recovery or explicit administrator enable. Events are never retained or queued for reconnect.</p>
 <label class="check"><input id="acceptBrokerRisk" type="checkbox">I have secured the broker topic and configured the recipient to reject stale authentication events.</label>
 <button id="enableMqtt" type="button" class="primary">Enable events until reboot</button>
 <button id="disableMqtt" type="button">Disable events</button>
@@ -54,18 +80,18 @@ button{border:1px solid var(--line);background:var(--panel);color:var(--ink);fon
 </section>
 <section class="panel" id="enrollPanel" hidden>
 <h2>Enroll a prepared card</h2>
-<p class="muted">Requires a pre-personalized DESFire AES application, a unique random 128-bit key and a stable 7-byte UID. Blank cards are not personalized here.</p>
+<p class="muted">Requires a pre-personalized DESFire AES application, a unique random 128-bit key and a stable 7-byte UID. Use the separate DESFire provisioning utility for blank cards; the access reader only verifies cards.</p>
 <form id="enroll" autocomplete="off">
 <label for="label">Cardholder name</label>
 <input id="label" maxlength="40" required autocomplete="off">
 <div class="grid">
 <div><label for="aid">Application ID (6 hex, on-wire order)</label><input id="aid" maxlength="6" pattern="[0-9a-fA-F]{6}" required autocomplete="off" spellcheck="false"></div>
-<div><label for="keyNo">AES key number (0–13)</label><input id="keyNo" type="number" min="0" max="13" step="1" value="0" required></div>
+<div><label for="keyNo">AES key number (0–13)</label><input id="keyNo" type="number" min="0" max="13" step="1" value="1" required></div>
 </div>
 <label for="key">Application AES-128 key (32 hex)</label>
 <input id="key" type="password" maxlength="32" pattern="[0-9a-fA-F]{32}" autocomplete="new-password" spellcheck="false" required>
-<label class="check"><input id="persistent" type="checkbox">Keep after restart (persistent NVS storage)</label>
-<label id="risk" class="check" hidden><input id="acceptFlashRisk" type="checkbox">I understand that unencrypted flash can expose keys to physical attackers. Revocation does not guarantee erasure of old flash pages.</label>
+<label class="check"><input id="persistent" type="checkbox">Keep after restart (encrypted vault)</label>
+<label id="risk" class="check" hidden><input id="acceptFlashRisk" type="checkbox">I have saved the vault recovery key. Older encrypted backups may contain revoked keys. Physical device tampering is not prevented.</label>
 <button id="start" type="submit" class="primary">Start 60 s enrollment</button>
 </form>
 </section>
@@ -79,9 +105,20 @@ let state=null,busy=false,refreshing=false,generation=0;
 function text(id,value){byId(id).textContent=value}
 function node(tag,value,cls){const n=document.createElement(tag);if(value!==undefined)n.textContent=value;if(cls)n.className=cls;return n}
 function setButtons(){
-  byId('start').disabled=busy||!state||!state.storageReady||!state.rngReady||!state.supportedReader||state.pendingSeconds>0||(byId('persistent').checked&&!byId('acceptFlashRisk').checked);
+  const validKey=/^[0-9a-fA-F]{64}$/.test(byId('vaultKey').value);
+  const management=!!(state&&!busy&&state.rngReady&&!state.pendingSeconds);
+  byId('createVault').disabled=!management||state.vaultExists||!validKey||!byId('savedRecovery').checked||(state.legacyPresent&&!byId('legacyRisk').checked);
+  byId('unlockVault').disabled=!management||!state.vaultExists||state.vaultUnlocked||!validKey;
+  byId('restoreVault').disabled=!management||state.vaultUnlocked||!validKey||!byId('restoreRisk').checked||!(byId('restoreFile').files||[]).length||(!state.vaultExists&&state.legacyPresent)||state.cards.length>0;
+  byId('lockVault').disabled=busy||!state||!state.vaultUnlocked;
+  byId('reviewVault').disabled=busy||!state||!state.vaultUnlocked||!state.reviewRequired||!byId('reviewed').checked;
+  byId('downloadVault').disabled=busy||!state||!state.vaultExists;
+  byId('generateVault').disabled=!management||state.vaultExists;
+  byId('persistent').disabled=!state||!state.vaultUnlocked;
+  if(byId('persistent').disabled)byId('persistent').checked=false;
+  byId('start').disabled=busy||!state||!state.storageReady||!state.rngReady||!state.supportedReader||state.pendingSeconds>0||(byId('persistent').checked&&(!state.vaultUnlocked||!byId('acceptFlashRisk').checked));
   byId('cancel').disabled=busy||!state||!state.pendingSeconds;
-  byId('enableMqtt').disabled=busy||!state||state.mqttEnabled||!state.mqttReady||!state.storageReady||!state.rngReady||!state.supportedReader||!byId('acceptBrokerRisk').checked;
+  byId('enableMqtt').disabled=busy||!state||state.mqttEnabled||state.reviewRequired||!state.mqttReady||!state.storageReady||!state.rngReady||!state.supportedReader||!byId('acceptBrokerRisk').checked;
   byId('disableMqtt').disabled=busy||!state||!state.mqttEnabled;
   byId('risk').hidden=!byId('persistent').checked;
 }
@@ -100,6 +137,15 @@ function render(){
   cards.replaceChildren();
   byId('enrollPanel').hidden=!(state&&state.storageReady&&state.rngReady&&state.supportedReader&&!state.pendingSeconds);
   byId('pending').hidden=!(state&&state.pendingSeconds>0);
+  byId('vaultSecret').hidden=!(state&&!state.vaultUnlocked);
+  byId('reviewWrap').hidden=!(state&&state.reviewRequired);
+  byId('legacyWrap').hidden=!(state&&state.legacyPresent&&!state.vaultExists);
+  byId('savedWrap').hidden=!(state&&!state.vaultExists);
+  byId('createVault').hidden=!(state&&!state.vaultExists);
+  byId('unlockVault').hidden=!(state&&state.vaultExists&&!state.vaultUnlocked);
+  byId('generateVault').hidden=!(state&&!state.vaultExists);
+  if(!state||state.vaultUnlocked){byId('vaultKey').value='';byId('vaultKey').type='password'}
+  text('vaultStatus',(!state?'Unavailable':state.vaultUnlocked?'Unlocked · encrypted at rest':state.vaultExists?'Locked · waiting for Home Assistant or recovery key':state.legacyPresent?'Legacy plaintext detected · migration required':'No vault · RAM-only credentials')+(state&&state.autoPaused?' · automatic recovery paused until reboot or manual MQTT enable':''));
   text('count',state?state.cards.length+'/16':'');
   if(!state){
     text('status','Card registry unavailable');
@@ -144,8 +190,45 @@ async function mutate(payload){
   busy=true;++generation;setButtons();text('notice','');
   try{await request(payload);text('notice','Request accepted.')}
   catch(e){text('notice',e.message||'Request failed.')}
-  finally{if('key' in payload)payload.key='';busy=false;setButtons();await refresh()}
+  finally{if('key' in payload)payload.key='';if('backup' in payload)payload.backup='';busy=false;setButtons();await refresh()}
 }
+function recoveryKey(){const value=byId('vaultKey').value;byId('vaultKey').value='';byId('vaultKey').type='password';return value}
+for(const id of ['vaultKey','savedRecovery','legacyRisk','restoreRisk','restoreFile','reviewed']){
+  byId(id).addEventListener(id==='vaultKey'?'input':'change',setButtons);
+}
+byId('generateVault').addEventListener('click',()=>{
+  if(byId('generateVault').disabled||location.protocol!=='https:')return;
+  const bytes=crypto.getRandomValues(new Uint8Array(32));
+  byId('vaultKey').value=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+  bytes.fill(0);byId('vaultKey').type='text';byId('savedRecovery').checked=false;setButtons();
+});
+byId('showVault').addEventListener('click',()=>{byId('vaultKey').type=byId('vaultKey').type==='password'?'text':'password'});
+byId('createVault').addEventListener('click',()=>{if(!byId('createVault').disabled)mutate({action:'vault_create',key:recoveryKey(),savedRecoveryKey:true,acceptLegacyRisk:byId('legacyRisk').checked})});
+byId('unlockVault').addEventListener('click',()=>{if(!byId('unlockVault').disabled)mutate({action:'vault_unlock',key:recoveryKey()})});
+byId('reviewVault').addEventListener('click',()=>{if(!byId('reviewVault').disabled){byId('reviewed').checked=false;mutate({action:'vault_review',reviewed:true})}});
+byId('lockVault').addEventListener('click',()=>{if(!byId('lockVault').disabled&&confirm('Lock vault and lose volatile credentials until unlocked?'))mutate({action:'vault_lock'})});
+byId('restoreVault').addEventListener('click',async()=>{
+  if(byId('restoreVault').disabled)return;
+  const file=byId('restoreFile').files[0];
+  if(!file||file.size<34||file.size>2080){text('notice','Invalid backup file size.');return}
+  if(!confirm('Restore the latest backup? This may restore previously revoked cards.'))return;
+  const key=recoveryKey();
+  try{
+    const bytes=new Uint8Array(await file.arrayBuffer());
+    if(!state||state.vaultUnlocked||busy)return;
+    const backup=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+    byId('restoreFile').value='';await mutate({action:'vault_restore',key,backup,acceptRestoreRisk:true});
+  }catch(e){text('notice','Unable to read backup.')}
+});
+byId('downloadVault').addEventListener('click',async()=>{
+  if(byId('downloadVault').disabled||location.protocol!=='https:')return;
+  try{
+    const response=await fetch('/desfire/backup',{headers,cache:'no-store',credentials:'same-origin'});
+    if(!response.ok)throw Error('Backup unavailable');
+    const blob=await response.blob(),url=URL.createObjectURL(blob),link=document.createElement('a');
+    link.href=url;link.download='desfire-vault.dfv';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }catch(e){text('notice',e.message||'Backup unavailable')}
+});
 byId('persistent').addEventListener('change',()=>{if(!byId('persistent').checked)byId('acceptFlashRisk').checked=false;setButtons()});
 byId('acceptFlashRisk').addEventListener('change',setButtons);
 byId('cancel').addEventListener('click',()=>mutate({action:'cancel'}));
@@ -157,13 +240,13 @@ byId('enroll').addEventListener('submit',async e=>{
   if(busy||!state||!state.storageReady||!state.rngReady||!state.supportedReader||state.pendingSeconds)return;
   const label=byId('label').value.trim(),aid=byId('aid').value,keyNo=Number(byId('keyNo').value);
   const key=byId('key').value,persistent=byId('persistent').checked,acceptFlashRisk=byId('acceptFlashRisk').checked;
-  if(!label||new TextEncoder().encode(label).length>40||!/^[0-9a-fA-F]{6}$/.test(aid)||!/^[0-9a-fA-F]{32}$/.test(key)||!Number.isInteger(keyNo)||keyNo<0||keyNo>13||(persistent&&!acceptFlashRisk)){
+  if(!label||new TextEncoder().encode(label).length>40||!/^[0-9a-fA-F]{6}$/.test(aid)||!/^[0-9a-fA-F]{32}$/.test(key)||!Number.isInteger(keyNo)||keyNo<0||keyNo>13||(persistent&&(!state.vaultUnlocked||!acceptFlashRisk))){
     text('notice','Enter a valid name, AID, AES key number and 32 hexadecimal key digits.');return;
   }
   byId('key').value='';
   await mutate({action:'stage',label,aid,keyNo,key,persistent,acceptFlashRisk});
 });
-window.addEventListener('pagehide',()=>{byId('key').value=''});
+window.addEventListener('pagehide',()=>{byId('key').value='';byId('vaultKey').value=''});
 refresh();
 setInterval(refresh,2000);
 </script>

@@ -37,7 +37,7 @@ jobs:
       - name: Test Ethernet IPv4 and DESFire mutual authentication
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev
+          sudo apt-get install -y libssl-dev libfreefare-dev libnfc-dev python3-yaml python3-jinja2
           c++ -std=c++17 -Wall -Wextra -Werror -I main/include \
             tests/ethernet_ipv4_test.cpp -o /tmp/ethernet_ipv4_test
           /tmp/ethernet_ipv4_test
@@ -49,9 +49,16 @@ jobs:
           /tmp/desfire_registry_test
           c++ -std=c++17 -Wall -Wextra -Werror -DCONFIG_IDF_TARGET_ESP32S3=1 \
             -I tests/desfire_platform_stubs -I main/include \
-            main/DesfireAuth.cpp main/DesfireRegistry.cpp main/DesfireManager.cpp \
+            main/DesfireAuth.cpp main/DesfireRegistry.cpp main/DesfireVault.cpp main/DesfireManager.cpp \
+            tests/desfire_vault_crypto_openssl.cpp \
             tests/desfire_manager_test.cpp -lcrypto -o /tmp/desfire_manager_test
           /tmp/desfire_manager_test
+          /tmp/desfire_manager_test boot
+          /tmp/desfire_manager_test legacy
+          /tmp/desfire_manager_test review
+          cc -std=c11 -Wall -Wextra -Werror tools/desfire-provision.c -o /tmp/desfire-provision $(pkg-config --cflags --libs libfreefare libnfc openssl)
+          /tmp/desfire-provision || test "$?" -eq 2
+          /usr/bin/python3 tests/desfire_ha_recovery_test.py
 
       - name: Test embedded DESFire administration page
         run: node tests/desfire_admin_page_test.mjs

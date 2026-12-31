@@ -14,7 +14,7 @@ namespace desfire {
 namespace {
 constexpr char kTag[] = "DESFire";
 constexpr int64_t kEnrollmentUs = 60LL * 1000000;
-constexpr std::size_t kMaxBlobBytes = 2048;
+constexpr std::size_t kMaxBlobBytes = kMaxVaultPlaintext;
 
 const char* report(RegistryResult result) {
     switch (result) {
@@ -35,6 +35,7 @@ Manager& Manager::instance() {
 
 Manager::~Manager() {
     pending_.reset();
+    wipe(vaultKey_.data(), vaultKey_.size());
     if (nvs_) nvs_close(nvs_);
     mbedtls_ctr_drbg_free(&drbg_);
 }
@@ -56,7 +57,7 @@ bool Manager::initRng() {
     wifi_mode_t mode = WIFI_MODE_NULL;
     if (esp_wifi_get_mode(&mode) != ESP_ERR_WIFI_NOT_INIT) return false;
     mbedtls_ctr_drbg_init(&drbg_);
-    const unsigned char personalization[] = "HomeKey-ESP32 DESFire v0.9.4";
+    const unsigned char personalization[] = "HomeKey-ESP32 DESFire v0.9.5";
     bootloader_random_enable();
     seedWindow_ = true;
     const int result = mbedtls_ctr_drbg_seed(&drbg_, entropy, this,
@@ -81,19 +82,32 @@ void Manager::begin() {
         status_ = "Credential namespace unavailable";
         return;
     }
+    std::size_t reviewSize = 0;
+    reviewRequired_ = nvs_get_blob(nvs_, "review_v2", nullptr, &reviewSize) != ESP_ERR_NVS_NOT_FOUND;
     std::size_t size = 0;
-    const esp_err_t read = nvs_get_blob(nvs_, "cards_v1", nullptr, &size);
-    if (read == ESP_ERR_NVS_NOT_FOUND) {
-        storageReady_ = true;
-    } else if (read == ESP_OK && size >= 2 && size <= kMaxBlobBytes) {
-        std::vector<uint8_t> blob(size);
-        storageReady_ = nvs_get_blob(nvs_, "cards_v1", blob.data(), &size) == ESP_OK &&
-                        size == blob.size() && registry_.decode(blob);
-        wipe(blob.data(), blob.size());
+    const auto read = nvs_get_blob(nvs_, "cards_v2", nullptr, &size);
+    if (read != ESP_ERR_NVS_NOT_FOUND) {
+        // Never fall back to a legacy plaintext registry if the vault is
+        // corrupt, locked, or its read fails.
+        vaultExists_ = true;
+        if (read == ESP_OK && size >= kVaultOverhead + 2 && size <= kMaxVaultBytes) {
+            vaultBlob_.resize(size);
+            if (nvs_get_blob(nvs_, "cards_v2", vaultBlob_.data(), &size) != ESP_OK ||
+                size != vaultBlob_.size() || !validVaultEnvelope(vaultBlob_))
+                vaultBlob_.clear();
+        }
+        std::size_t oldSize = 0;
+        legacyPresent_ = nvs_get_blob(nvs_, "cards_v1", nullptr, &oldSize) != ESP_ERR_NVS_NOT_FOUND;
+        status_ = vaultBlob_.empty() ? "Vault invalid; restore a verified backup" : "Encrypted vault locked";
+    } else {
+        size = 0;
+        const auto legacy = nvs_get_blob(nvs_, "cards_v1", nullptr, &size);
+        legacyPresent_ = legacy != ESP_ERR_NVS_NOT_FOUND;
+        storageReady_ = !legacyPresent_;
+        status_ = legacyPresent_ ? "Legacy registry blocked; explicit migration required" :
+                  !rngReady_ ? "Secure RNG unavailable; no authentication" :
+                  "Ready (RAM only until vault creation)";
     }
-    status_ = !storageReady_ ? "Credential storage invalid; no authentication" :
-              !rngReady_ ? "Secure RNG unavailable; no authentication" :
-              "Ready (MQTT events disabled; no local unlock)";
     ESP_LOGI(kTag, "Registry: %s", status_);
 }
 
@@ -118,6 +132,11 @@ RegistryStatus Manager::snapshot() {
     out.storageReady = storageReady_;
     out.rngReady = rngReady_;
     out.mqttEnabled = mqttEnabled_;
+    out.vaultExists = vaultExists_;
+    out.vaultUnlocked = vaultUnlocked_;
+    out.legacyPresent = legacyPresent_;
+    out.autoPaused = autoPaused_;
+    out.reviewRequired = reviewRequired_;
     out.pendingSeconds = pending_ ? static_cast<unsigned>((deadline_ - now + 999999) / 1000000) : 0;
     out.status = status_;
     for (const auto& c : registry_.entries())
@@ -132,9 +151,10 @@ void Manager::setEventSink(EventSink sink) {
 
 const char* Manager::setMqttEnabled(bool enabled) {
     std::scoped_lock lock(mutex_);
-    if (enabled && (!storageReady_ || !rngReady_ || !eventSink_))
+    if (enabled && (!storageReady_ || !rngReady_ || !eventSink_ || reviewRequired_))
         return "Secure authentication unavailable";
     mqttEnabled_ = enabled;
+    autoPaused_ = !enabled; // an explicit operator disable must not be undone by HA
     return nullptr;
 }
 
@@ -155,6 +175,7 @@ const char* Manager::stage(const Credential& c) {
     expireLocked(esp_timer_get_time());
     if (!storageReady_ || !rngReady_) return "Secure credential management unavailable";
     if (pending_) return "Enrollment already pending; cancel or wait for expiry";
+    if (c.persistent && !vaultUnlocked_) return "Unlock or create encrypted vault first";
     if (!registry_.canStage(c)) return "Invalid, duplicate key or registry full";
     pending_ = c;
     deadline_ = esp_timer_get_time() + kEnrollmentUs;
@@ -171,20 +192,185 @@ void Manager::cancel() {
     }
 }
 
+bool Manager::commitEnvelope(const std::vector<uint8_t>& envelope) {
+    if (!nvs_ || !validVaultEnvelope(envelope) ||
+        nvs_set_blob(nvs_, "cards_v2", envelope.data(), envelope.size()) != ESP_OK ||
+        nvs_commit(nvs_) != ESP_OK) {
+        // A commit error can be ambiguous: require restart before new writes;
+        // never authenticate from a possibly superseded in-memory registry.
+        storageReady_ = false;
+        mqttEnabled_ = false;
+        vaultExists_ = true;
+        status_ = "Vault write failed; restart and inspect backup";
+        return false;
+    }
+    vaultBlob_ = envelope;
+    vaultExists_ = true;
+    return true;
+}
+
+bool Manager::writeVault(const Registry& next, const VaultKey& key) {
+    VaultNonce nonce{};
+    if (!rngReady_ || mbedtls_ctr_drbg_random(&drbg_, nonce.data(), nonce.size()) != 0) {
+        rngReady_ = false;
+        mqttEnabled_ = false;
+        return false;
+    }
+    std::vector<uint8_t> envelope;
+    return sealVault(next, key, nonce, envelope) && commitEnvelope(envelope);
+}
+
+const char* Manager::createVault(const VaultKey& key, bool acceptLegacyRisk) {
+    std::scoped_lock lock(mutex_);
+    if (!nvs_ || !rngReady_ || vaultExists_ || pending_ || !validVaultKey(key))
+        return "Cannot create vault in current state";
+    Registry migrated;
+    if (legacyPresent_) {
+        if (!acceptLegacyRisk) return "Legacy migration requires confirmation";
+        std::size_t n = 0;
+        if (nvs_get_blob(nvs_, "cards_v1", nullptr, &n) != ESP_OK ||
+            n < 2 || n > kMaxBlobBytes) return "Legacy registry unavailable";
+        std::vector<uint8_t> old(n);
+        const bool ok = nvs_get_blob(nvs_, "cards_v1", old.data(), &n) == ESP_OK &&
+            n == old.size() && migrated.decode(old);
+        wipe(old.data(), old.size());
+        if (!ok) return "Legacy registry invalid; no changes made";
+    }
+    const Registry& source = legacyPresent_ ? migrated : registry_;
+    if (!writeVault(source, key)) return "Vault could not be created";
+    vaultKey_ = key;
+    vaultUnlocked_ = storageReady_ = true;
+    mqttEnabled_ = false;
+    if (legacyPresent_) {
+        registry_ = std::move(migrated);
+        // Commit encrypted data BEFORE logically removing plaintext. A v2
+        // envelope always wins at reboot, even if this erase fails.
+        const bool erased = nvs_erase_key(nvs_, "cards_v1") == ESP_OK && nvs_commit(nvs_) == ESP_OK;
+        legacyPresent_ = !erased;
+        status_ = erased ? "Vault migrated; rotate previously plaintext card keys" :
+                          "Vault migrated; legacy plaintext remains; rotate card keys";
+    } else status_ = "Encrypted vault ready";
+    return nullptr;
+}
+
+const char* Manager::unlockVault(const VaultKey& key) {
+    std::scoped_lock lock(mutex_);
+    return unlockVaultLocked(key);
+}
+
+const char* Manager::autoUnlockVault(const VaultKey& key) {
+    std::scoped_lock lock(mutex_);
+    if (autoPaused_ || reviewRequired_ || pending_ || !rngReady_ || !eventSink_)
+        return "Automatic recovery paused or unavailable";
+    if (!vaultUnlocked_) {
+        if (const char* error = unlockVaultLocked(key)) return error;
+    } else {
+        uint8_t difference = 0;
+        for (size_t i=0;i<key.size();++i) difference |= key[i] ^ vaultKey_[i];
+        if (difference || !storageReady_) return "Incorrect recovery key or unavailable vault";
+    }
+    mqttEnabled_ = true;
+    status_ = "Encrypted vault automatically unlocked; MQTT enabled";
+    return nullptr;
+}
+
+const char* Manager::unlockVaultLocked(const VaultKey& key) {
+    if (!vaultExists_ || vaultUnlocked_ || !rngReady_ || !nvs_ || vaultBlob_.empty())
+        return "Vault not available for unlock";
+    // Re-read durable bytes; never unlock a stale cached backup after a write error.
+    std::size_t n = 0;
+    if (nvs_get_blob(nvs_, "cards_v2", nullptr, &n) != ESP_OK ||
+        n < kVaultOverhead+2 || n > kMaxVaultBytes) return "Vault unavailable";
+    std::vector<uint8_t> durable(n);
+    Registry opened;
+    if (nvs_get_blob(nvs_, "cards_v2", durable.data(), &n) != ESP_OK ||
+        n != durable.size() || !openVault(durable, key, opened))
+        return "Incorrect recovery key or corrupt vault";
+    registry_ = std::move(opened);
+    vaultBlob_.swap(durable);
+    vaultKey_ = key;
+    vaultUnlocked_ = storageReady_ = true;
+    mqttEnabled_ = false;
+    status_ = "Encrypted vault unlocked; MQTT disabled until enabled";
+    return nullptr;
+}
+
+void Manager::lockVaultLocked() {
+    pending_.reset();
+    deadline_ = 0;
+    mqttEnabled_ = false;
+    if (!vaultExists_) return;
+    registry_ = Registry{};
+    wipe(vaultKey_.data(), vaultKey_.size());
+    vaultUnlocked_ = storageReady_ = false;
+    status_ = "Encrypted vault locked";
+}
+void Manager::lockVault(bool pauseAutomatic) {
+    std::scoped_lock lock(mutex_);
+    if (pauseAutomatic) autoPaused_ = true;
+    lockVaultLocked();
+}
+
+std::vector<uint8_t> Manager::backupVault() {
+    std::scoped_lock lock(mutex_);
+    // Read the committed envelope rather than serving an old cached version.
+    std::size_t n = 0;
+    if (!vaultExists_ || !nvs_ || nvs_get_blob(nvs_, "cards_v2", nullptr, &n) != ESP_OK ||
+        n < kVaultOverhead+2 || n > kMaxVaultBytes) return {};
+    std::vector<uint8_t> out(n);
+    if (nvs_get_blob(nvs_, "cards_v2", out.data(), &n) != ESP_OK ||
+        n != out.size() || !validVaultEnvelope(out)) return {};
+    return out;
+}
+
+const char* Manager::restoreVault(const VaultKey& key, const std::vector<uint8_t>& envelope) {
+    std::scoped_lock lock(mutex_);
+    if (!nvs_ || !rngReady_ || vaultUnlocked_ || pending_ || !registry_.entries().empty() ||
+        (legacyPresent_ && !vaultExists_)) return "Lock vault or clear volatile test credentials before restore";
+    Registry restored;
+    if (!openVault(envelope, key, restored)) return "Backup authentication failed; no changes made";
+    // Persist the review marker BEFORE replacing credentials. Even a reboot
+    // must not auto-arm a restored, potentially older credential registry.
+    const uint8_t needsReview = 1;
+    reviewRequired_ = true;
+    if (nvs_set_blob(nvs_, "review_v2", &needsReview, 1) != ESP_OK ||
+        nvs_commit(nvs_) != ESP_OK) return "Cannot persist recovery review marker";
+    // Re-encrypt with a fresh nonce before committing; never import a raw
+    // plaintext backup, and leave the restored vault locked pending review.
+    if (!writeVault(restored, key)) return "Could not commit restored vault";
+    autoPaused_ = true; // require explicit review before any auto recovery
+    lockVaultLocked();
+    status_ = "Backup restored; unlock and review revoked cards before enabling MQTT";
+    return nullptr;
+}
+
+const char* Manager::confirmRestoredVault() {
+    std::scoped_lock lock(mutex_);
+    if (!reviewRequired_ || !vaultUnlocked_ || !storageReady_ || !nvs_)
+        return "Unlock restored vault before reviewing credentials";
+    if (nvs_erase_key(nvs_, "review_v2") != ESP_OK || nvs_commit(nvs_) != ESP_OK)
+        return "Cannot clear recovery review marker";
+    reviewRequired_ = false;
+    autoPaused_ = false; // HA may recover after explicit reviewed confirmation
+    status_ = "Restore reviewed; secure MQTT may be enabled";
+    return nullptr;
+}
+
 bool Manager::save(const Registry& next) {
     auto blob = next.encode();
     auto old = registry_.encode();
     const bool unchanged = blob == old;
     wipe(old.data(), old.size());
-    // Volatile credentials are never written to flash.
-    const bool success = unchanged || (nvs_set_blob(nvs_, "cards_v1", blob.data(), blob.size()) == ESP_OK &&
-                                        nvs_commit(nvs_) == ESP_OK);
     wipe(blob.data(), blob.size());
-    if (!success) {
-        storageReady_ = false;  // inconsistent storage; block further authentication
-        ESP_LOGE(kTag, "Credential persistence failed; authentication disabled");
+    // Volatile credentials are never written. Persistent ones require an
+    // explicitly unlocked vault, even on an otherwise unencrypted firmware.
+    if (unchanged) return true;
+    if (!vaultUnlocked_ || !writeVault(next, vaultKey_)) {
+        storageReady_ = false;
+        mqttEnabled_ = false;
+        return false;
     }
-    return success;
+    return true;
 }
 
 const char* Manager::revoke(const CardUid& uid) {
@@ -203,6 +389,11 @@ bool Manager::handle(INfcReader& reader, const std::vector<uint8_t>& bytes,
                      uint8_t sak, bool candidate) {
     std::scoped_lock lock(mutex_);
     expireLocked(esp_timer_get_time());
+    // A locked/corrupt vault hides its UID selectors. Consume all ISO-DEP
+    // and all seven-byte tags after the HomeKey path, rather than exposing
+    // a secure card as a legacy UID event. Ordinary four-byte tags still work.
+    if (!storageReady_ && (vaultExists_ || legacyPresent_ || !nvs_))
+        return (sak & 0x20) || bytes.size() == CardUid{}.size();
     CardUid uid{};
     if (bytes.size() != uid.size()) {
         // Random UID mode is unsupported. Consume an ISO-DEP enrollment

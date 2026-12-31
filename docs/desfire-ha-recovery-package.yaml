@@ -1,0 +1,65 @@
+# Home Assistant package. Install only after verifying network TLS and the
+# reader's certificate. This does NOT open the physical lock.
+# Disable this automation before intentional service work. The reader also
+# honors an explicit manual lock or MQTT disable until reboot/manual enable.
+rest_command:
+  puerta_calle_desfire_estado:
+    url: !secret puerta_calle_desfire_api_url
+    method: GET
+    username: !secret puerta_calle_desfire_web_user
+    password: !secret puerta_calle_desfire_web_password
+    authentication: basic
+    verify_ssl: true
+    timeout: 5
+    headers:
+      X-Desfire-Admin: "1"
+  puerta_calle_desfire_recuperar:
+    url: !secret puerta_calle_desfire_api_url
+    method: POST
+    username: !secret puerta_calle_desfire_web_user
+    password: !secret puerta_calle_desfire_web_password
+    authentication: basic
+    verify_ssl: true
+    timeout: 8
+    content_type: application/json
+    headers:
+      X-Desfire-Admin: "1"
+    # JSON string held ONLY in secrets.yaml; never put the recovery key into
+    # automation variables, notification content or service-call data.
+    payload: !secret puerta_calle_desfire_recovery_payload
+
+automation:
+  - id: puerta_calle_desfire_recuperacion
+    alias: Puerta Calle - NFC DESFire - Recuperación automática
+    description: Restaura el almacén DESFire tras reiniciar, sin abrir la puerta
+    mode: single
+    trace:
+      stored_traces: 0
+    triggers:
+      - trigger: homeassistant
+        event: start
+      - trigger: mqtt
+        topic: !secret puerta_calle_homekey_lwt_topic
+        payload: "online"
+      - trigger: time_pattern
+        minutes: "/1"
+    actions:
+      - action: rest_command.puerta_calle_desfire_estado
+        response_variable: status_response
+        continue_on_error: true
+      - condition: template
+        value_template: >-
+          {% set response = status_response | default({}) %}
+          {% set content = response.get('content', {}) %}
+          {% set state = content.get('data', {}) if content is mapping else {} %}
+          {{ response.get('status') == 200 and content is mapping
+             and content.get('success') == true
+             and state.get('vaultExists') == true
+             and state.get('autoPaused') == false
+             and state.get('reviewRequired') == false
+             and state.get('mqttReady') == true
+             and state.get('supportedReader') == true
+             and state.get('pendingSeconds', 1) == 0
+             and (state.get('vaultUnlocked') == false or state.get('mqttEnabled') == false) }}
+      - action: rest_command.puerta_calle_desfire_recuperar
+        continue_on_error: true

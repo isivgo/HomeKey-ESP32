@@ -144,6 +144,7 @@ private:
   static esp_err_t handleCertificateDelete(httpd_req_t *req);
   static esp_err_t handleDesfireAdminPage(httpd_req_t *req);
   static esp_err_t handleDesfireCards(httpd_req_t *req);
+  static esp_err_t handleDesfireBackup(httpd_req_t *req);
   static esp_err_t handleDesfireMutation(httpd_req_t *req);
   static bool requireDesfireAdmin(httpd_req_t *req, WebServerManager *instance);
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DesfireAccessEvent.hpp"
+#include "DesfireVault.hpp"
 #include "mbedtls/ctr_drbg.h"
 #include <mutex>
 #include <optional>
@@ -20,6 +21,7 @@ struct RegistryStatus {
     bool storageReady = false;
     bool rngReady = false;
     bool mqttEnabled = false;
+    bool vaultExists = false, vaultUnlocked = false, legacyPresent = false, autoPaused = false, reviewRequired = false;
     unsigned pendingSeconds = 0;
     std::string status;
     std::vector<PublicCard> cards;
@@ -39,8 +41,15 @@ public:
     // Set once before the polling task starts. The sink must not call Manager.
     using EventSink = std::function<bool(const AccessEvent&)>;
     void setEventSink(EventSink sink);
-    // Session-only opt-in: reboot/OTA always disarms experimental events.
+    // Session-only opt-in: HA may securely re-arm after reboot.
     const char* setMqttEnabled(bool enabled);
+    const char* createVault(const VaultKey& key, bool acceptLegacyRisk);
+    const char* unlockVault(const VaultKey& key);
+    const char* autoUnlockVault(const VaultKey& key);
+    void lockVault(bool pauseAutomatic = true);
+    const char* confirmRestoredVault();
+    std::vector<uint8_t> backupVault();
+    const char* restoreVault(const VaultKey& key, const std::vector<uint8_t>& envelope);
 
     // NFC polling task only. Returns true if the tag belongs to this
     // experimental flow; suppress legacy TAG_TAP for consumed tags.
@@ -54,6 +63,10 @@ private:
     static int entropy(void* context, unsigned char* output, std::size_t length);
     void expireLocked(int64_t now);
     bool save(const Registry& next);
+    bool writeVault(const Registry& next, const VaultKey& key);
+    bool commitEnvelope(const std::vector<uint8_t>& envelope);
+    void lockVaultLocked();
+    const char* unlockVaultLocked(const VaultKey& key);
     void reportAccess(const Credential& credential, AccessReason reason);
 
     std::mutex mutex_;
@@ -63,6 +76,9 @@ private:
     bool storageReady_ = false, rngReady_ = false, initialized_ = false;
     bool seedWindow_ = false;
     bool mqttEnabled_ = false;
+    bool vaultExists_ = false, vaultUnlocked_ = false, legacyPresent_ = false, autoPaused_ = false, reviewRequired_ = false;
+    VaultKey vaultKey_{};
+    std::vector<uint8_t> vaultBlob_;
     EventSink eventSink_;
     nvs_handle_t nvs_ = 0;
     mbedtls_ctr_drbg_context drbg_{};

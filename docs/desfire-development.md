@@ -1,12 +1,100 @@
-# External NFC credentials — 0.9.4-desfire-dev.1
+# External NFC credentials — 0.9.5-desfire-dev.1
 
-## 0.9.4: dedicated authentication results (experimental)
+## 0.9.5: encrypted vault, unattended recovery and blank-card preparation
+
+**No manual unlock on normal restarts after initial setup.** The ESP boots
+with the DESFire vault locked. Home Assistant automatically sends the recovery
+key through authenticated HTTPS after the reader's verified MQTT connection
+is ready. The original HomeKey implementation operates independently. This is
+not an unlock command for the physical door.
+
+### Initial setup (one time)
+
+1. Keep the existing production reader untouched until bench validation. Use the
+   matching firmware OTA and web interface from the build. Do not write a factory
+   image over the working reader.
+2. Configure a fixed IP or reserved DHCP address and verified HTTPS in the reader.
+   Use a certificate that Home Assistant trusts and whose subject/SAN matches
+   the URL; keep certificate verification enabled. Configure verified MQTT TLS,
+   a dedicated broker account, the exact DESFire topic ACL, and reliable time.
+3. In System Settings > NFC cards, create the encrypted vault with the generated
+   random 256-bit recovery key (64 hex characters; not a human password).
+   Save the key separately in a password manager/offline recovery record.
+4. Configure the included [Home Assistant recovery package](desfire-ha-recovery-package.yaml)
+   and [example secrets](desfire-ha-recovery-secrets.example.yaml). Place the
+   real values only in Home Assistant's local secrets.yaml, protect backups
+   containing secrets, and do not enable REST/MQTT debug logging of credentials.
+   The URL ends in /desfire/cards. Use the actual LWT topic, not a guessed MAC.
+   If packages are not enabled, merge the rest_command and automation sections
+   into the current Home Assistant configuration rather than replacing it.
+5. The automation runs at HA startup, on the reader's MQTT online event, and
+   once per minute as fallback. It reads state first, and sends the secret only
+   when a vault is present, recovery is allowed, and verified MQTT is ready.
+   The reader validates the key, unlocks the encrypted registry and arms MQTT.
+   If HA or the trusted TLS connection is unavailable, DESFire waits safely
+   until recovery becomes possible. It does not open the door itself.
+6. Persistent enrollment requires the unlocked AES-256-GCM vault. Every
+   registry write uses a fresh 96-bit nonce from the seeded ESP DRBG and an
+   authenticated 128-bit tag. The key is wiped on vault lock, OTA or server
+   shutdown and never written to flash. A normal reboot does not need an
+   operator: HA supplies it again. The manual lock/MQTT disable action pauses
+   automatic recovery for that boot; manually unlock/enable MQTT or reboot
+   when maintenance is complete. A restored backup requires a review even
+   after reboot, as described below.
+
+### Backup, recovery and security boundaries
+
+- Download the encrypted .dfv backup after every enrollment/revocation. It
+  contains only persistent DESFire records and does not include HomeKit,
+  network or MQTT configuration. Keep the latest version and its independent
+  recovery key. Backups cannot be opened without the random key.
+- Restore validates the authentication tag and registry format before replacing
+  storage. It re-encrypts with a fresh nonce and leaves the vault locked. A
+  durable review marker prevents automatic MQTT recovery even after reboot.
+  Unlock, inspect the restored list, revoke obsolete credentials, then
+  explicitly confirm the review. An old backup can reintroduce a previously
+  revoked credential: enforce a separate HA allowlist and freshness/replay
+  policy, and keep only current backup copies.
+- If migrating the experimental plaintext v1 registry, the administrator must
+  explicitly consent. An encrypted v2 record is committed first; then the old
+  logical NVS key is removed. Old flash pages may retain plaintext and require
+  rotating the card keys. v2 always takes precedence, including if corrupt.
+  The user's original upstream 0.9 installation has no v1 DESFire records.
+- This is protection against offline reading of the encrypted credential
+  database, **not** secure boot or full flash encryption. The ESP's other
+  configuration, server private key and secrets may remain on unencrypted
+  flash. A physically modified/cloned reader, RAM inspection, compromised
+  Home Assistant, broker or rollback are outside this protection boundary.
+  Restrict the reader/network; never expose its management interface publicly.
+  HA holds the recovery key and must be protected. No eFuse, flash layout,
+  HomeKit credentials or OTA partition change is performed.
+- While persistent credentials are locked/corrupt, the reader suppresses
+  non-HomeKey ISO-DEP and seven-byte UID tags rather than allowing a secure
+  credential to fall back to legacy UID handling. The existing ordinary
+  four-byte tag flow and genuine HomeKey remain separate. Never allowlist
+  a secure DESFire UID on a generic UID-only automation.
+
+### Prepare a new card
+
+See [DESFire card preparation](desfire-provisioning.md) for the separate
+libfreefare utility. It supports inspecting a recognized card and preparing a
+dedicated empty, factory-key card with random independent PICC administrator,
+application administrator and access credentials. It does not format or
+delete existing applications. A private recovery journal is written before
+any mutation. The access reader continues to use only verification; it never
+executes card personalization writes. Actual EV3 + reader compatibility,
+interrupted-write recovery, and EV2First authentication require physical
+tests before deployment.
+
+
+
+## 0.9.4: dedicated authentication results (prior milestone)
 
 - The original HomeKey and generic NFC topic is unchanged. The new topic is
   `<MQTT client ID>/desfire/auth`; the exact topic is displayed in the NFC cards
   administration page. The client ID must be a single safe topic segment, and
   the topic must not collide with existing event or command topics.
-- Events are **off by default and disarmed on every reboot or OTA**. Enable
+- In 0.9.4 events were **off by default and disarmed on every reboot or OTA**. In 0.9.5 HA can automatically recover the vault and re-arm events. Enable
   explicitly from the HTTPS-authenticated NFC cards page only after applying
   broker ACLs. The reader requires validated MQTT TLS with a CA certificate,
   hostname checking, authenticated broker credentials (username/password or a
@@ -48,6 +136,8 @@
 
 
 ## 0.9.3: verified enrollment, registry, revocation (prior milestone)
+
+The plaintext persistence described below is historical; v0.9.5 requires the encrypted vault for new persistent credentials.
 
 System Settings > Quick Actions > NFC cards opens a separate administration page at
 `/desfire-admin`. The page is embedded in the application flash rather than
@@ -105,7 +195,8 @@ c++ -std=c++17 -Wall -Wextra -Werror -I main/include \
 /tmp/desfire_registry_test
 c++ -std=c++17 -Wall -Wextra -Werror -DCONFIG_IDF_TARGET_ESP32S3=1 \
   -I tests/desfire_platform_stubs -I main/include \
-  main/DesfireAuth.cpp main/DesfireRegistry.cpp main/DesfireManager.cpp \
+  main/DesfireAuth.cpp main/DesfireRegistry.cpp main/DesfireVault.cpp main/DesfireManager.cpp \
+  tests/desfire_vault_crypto_openssl.cpp \
   tests/desfire_manager_test.cpp -lcrypto -o /tmp/desfire_manager_test
 /tmp/desfire_manager_test
 ```
@@ -224,7 +315,7 @@ not erase the working reader. Validate with the original PN532 and W5500 wiring.
   personalization and production-grade at-rest protection remain open.
 - 0.9.4: separate authenticated NFC result topic, non-retained events, broker
   ACLs/TLS and HA observation implemented; physical integration remains to be tested.
-- 0.9.5: rollback/recovery, key protection, threat and hardware testing.
+- 0.9.5: encrypted vault, authenticated HA automatic recovery, encrypted backup, controlled migration and separate blank-card utility implemented; physical provisioning and end-to-end testing remain open.
 - 1.0.0: stable only after verification.
 
 No irreversible eFuse or flash encryption changes are made in this milestone.

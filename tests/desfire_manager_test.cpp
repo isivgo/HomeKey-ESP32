@@ -96,8 +96,41 @@ Credential makeCard(uint8_t n, bool persistent = false) {
 }
 Bytes bytes(const Credential& c) { return Bytes(c.uid.begin(),c.uid.end()); }
 
-int main() {
+int main(int argc, char** argv) {
     auto& manager = Manager::instance();
+    if (argc>1) {
+        VaultKey key{};for(size_t i=0;i<key.size();++i)key[i]=uint8_t(i+1);
+        VaultNonce nonce{};nonce[0]=1;
+        Registry preexisting;
+        const auto card=makeCard(7,true);
+        assert(preexisting.addVerified(card,[](const Registry&){return true;})==RegistryResult::Ok);
+        std::vector<uint8_t> envelope;
+        assert(sealVault(preexisting,key,nonce,envelope));
+        const std::string mode=argv[1];
+        if(mode=="legacy")testNvsValues["cards_v1"]=preexisting.encode();
+        else testNvsValues["cards_v2"]=envelope;
+        if(mode=="review")testNvsValues["review_v2"]={1};
+        manager.begin();
+        manager.setEventSink([](const AccessEvent&){return true;});
+        Reader reader(card);
+        assert(!manager.snapshot().storageReady && !manager.snapshot().mqttEnabled);
+        assert(manager.handle(reader,bytes(card),0x20,true) && reader.calls==0);
+        if(mode=="legacy"){
+            assert(manager.snapshot().legacyPresent && manager.createVault(key,false)!=nullptr);
+            assert(manager.createVault(key,true)==nullptr && manager.snapshot().vaultUnlocked);
+            assert(!testNvsValues.count("cards_v1") && testNvsValues.count("cards_v2"));
+        }else if(mode=="review"){
+            assert(manager.snapshot().reviewRequired && manager.autoUnlockVault(key)!=nullptr);
+            assert(manager.unlockVault(key)==nullptr && manager.setMqttEnabled(true)!=nullptr);
+            assert(manager.confirmRestoredVault()==nullptr);
+            assert(manager.autoUnlockVault(key)==nullptr);
+        }else{
+            assert(manager.autoUnlockVault(key)==nullptr && manager.snapshot().mqttEnabled);
+            assert(manager.handle(reader,bytes(card),0x20,true) && reader.calls==3);
+        }
+        std::cout<<"DESFire startup scenario "<<mode<<" passed\n";
+        return 0;
+    }
     manager.begin();
     assert(manager.snapshot().rngReady && manager.snapshot().storageReady);
     assert(!testEntropyEnabled);
@@ -160,18 +193,49 @@ int main() {
     assert(manager.handle(r1,bytes(c1),0x20,true) && !r1.calls);
     assert(events.size()==5 && events.back().reason==AccessReason::Revoked && !events.back().authenticated());
     const auto c2=makeCard(2,true);
+    assert(manager.stage(c2)!=nullptr); // no plaintext persistence
+    VaultKey vaultKey{};
+    for(size_t i=0;i<vaultKey.size();++i)vaultKey[i]=uint8_t(i+1);
+    auto wrongKey=vaultKey;wrongKey[0]^=1;
+    assert(manager.createVault(vaultKey,false)==nullptr);
+    assert(manager.snapshot().vaultUnlocked && testNvsWrites==1);
+    assert(!manager.snapshot().mqttEnabled);
+    assert(manager.autoUnlockVault(wrongKey)!=nullptr);
+    assert(manager.autoUnlockVault(vaultKey)==nullptr);
     Reader r2(c2);
     assert(manager.stage(c2)==nullptr);
     assert(manager.handle(r2,bytes(c2),0x20,true) && r2.calls==3);
-    assert(testNvsWrites==1 && events.size()==5); // enrollment is not access
+    assert(testNvsWrites==2 && events.size()==5); // enrollment is not access
     assert(manager.setMqttEnabled(false)==nullptr && !manager.snapshot().mqttEnabled);
     r2.calls=0; assert(manager.handle(r2,bytes(c2),0x20,true) && r2.calls==3 && events.size()==5);
     Registry persisted;
-    assert(persisted.decode(testNvsBlob) && persisted.entries().size()==1);
+    auto backup=manager.backupVault();
+    assert(backup==testNvsValues.at("cards_v2") && !testNvsValues.count("cards_v1"));
+    assert(!openVault(backup,wrongKey,persisted));
+    assert(openVault(backup,vaultKey,persisted) && persisted.entries().size()==1);
+    auto tampered=backup; tampered.back()^=1;
+    assert(!openVault(tampered,vaultKey,persisted));
+    manager.lockVault();
+    assert(!manager.snapshot().vaultUnlocked && !manager.snapshot().mqttEnabled && manager.snapshot().autoPaused);
+    assert(manager.autoUnlockVault(vaultKey)!=nullptr);
+    assert(manager.handle(r2,bytes(c2),0x20,true) && manager.handle(r2,bytes(c2),0,false));
+    assert(!manager.handle(r2,Bytes({4,1,2,3}),0,false));
+    assert(manager.unlockVault(wrongKey)!=nullptr);
+    assert(manager.unlockVault(vaultKey)==nullptr && manager.snapshot().cards.size()==1);
     assert(persisted.find(c2.uid) && !persisted.find(c2.uid)->revoked);
     assert(manager.revoke(c2.uid)==nullptr);
-    assert(persisted.decode(testNvsBlob) && persisted.find(c2.uid)->revoked &&
+    auto revokedBackup=manager.backupVault();
+    assert(revokedBackup!=backup && openVault(revokedBackup,vaultKey,persisted) && persisted.find(c2.uid)->revoked &&
            persisted.find(c2.uid)->key==AesKey{});
+    manager.lockVault();
+    assert(manager.restoreVault(wrongKey,revokedBackup)!=nullptr);
+    assert(manager.restoreVault(vaultKey,tampered)!=nullptr);
+    assert(manager.backupVault()==revokedBackup);
+    assert(manager.restoreVault(vaultKey,revokedBackup)==nullptr);
+    assert(!manager.snapshot().vaultUnlocked && manager.snapshot().reviewRequired && manager.backupVault()!=revokedBackup);
+    assert(manager.unlockVault(vaultKey)==nullptr && manager.snapshot().cards[0].revoked);
+    assert(manager.setMqttEnabled(true)!=nullptr);
+    assert(manager.confirmRestoredVault()==nullptr && !manager.snapshot().reviewRequired);
     const auto c3=makeCard(3,true);
     Reader r3(c3);
     assert(manager.stage(c3)==nullptr);
@@ -180,8 +244,8 @@ int main() {
     assert(manager.stage(c3)==nullptr);
     testNvsFail=true;
     assert(manager.handle(r3,bytes(c3),0x20,true));
-    assert(!manager.snapshot().storageReady && manager.snapshot().cards.size()==2);
+    assert(!manager.snapshot().storageReady && manager.snapshot().cards.size()==1);
     assert(manager.stage(c3)!=nullptr);
     assert(manager.setMqttEnabled(true)!=nullptr);
-    std::cout << "DESFire registry, enrollment and authenticated event flow checks passed\n";
+    std::cout << "DESFire registry, enrollment, encrypted vault, backup and authenticated event flow checks passed\n";
 }
