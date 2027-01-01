@@ -1,4 +1,13 @@
-# External NFC credentials — 0.9.7-desfire-dev.1
+# External NFC credentials — 1.0.0-rc.1
+
+## Release candidate: consolidation and physical acceptance
+
+Read the [Spanish migration and acceptance guide](1.0.0-rc.1-installation.md).
+The RC preserves the original 4 MiB flash map and schema-2 access. OTA now
+requires active HTTPS, a strong web password, exact destination size limits,
+and bounded receipt. The HA recovery package checks the OTA pause. Metadata
+and matching binaries are verified by CI; no physical migration or stable
+release is implied. The legacy HomeKey and four-byte UID path are unchanged.
 
 ## 0.9.7: Home Assistant-controlled access with one-time verification
 

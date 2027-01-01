@@ -33,6 +33,7 @@ button{border:1px solid var(--line);background:var(--panel);color:var(--ink);fon
 <h2>Reader status</h2>
 <p id="status">Loading…</p>
 <p id="details" class="muted"></p>
+<p id="memory" class="muted"></p>
 <div id="pending" hidden>
 <p id="countdown"></p>
 <button id="cancel" type="button">Cancel enrollment</button>
@@ -181,18 +182,20 @@ function render(){
   text('count',state?state.cards.length+'/16':'');
   if(!state){
     text('status','Card registry unavailable');
-    text('details','');
+    text('details','');text('memory','');
     text('mqttStatus','Unavailable');text('mqttTopic','');text('mqttReader','');
     cards.append(node('p','No registry data available.','muted'));
     byId('key').value='';
     setButtons();
     return;
   }
-  text('status',state.status);
+  text('status',state.otaInProgress?'OTA in progress · DESFire paused':state.status);
   text('mqttStatus',(state.mqttEnabled?'Enabled for this boot':'Disabled')+' · '+(state.mqttReady?'Secure connection ready':(!state.mqttVerifiedTransport?'Verified TLS and valid broker credentials required':!state.mqttConnected?'Broker disconnected':!state.clockReady?'Clock not synchronized':'Invalid or conflicting topic')));
   text('mqttTopic',state.mqttTopic?'Topic: '+state.mqttTopic:'No valid topic');
   text('mqttReader',state.mqttReaderId?'Reader ID: '+state.mqttReaderId+' · Event schema: '+state.eventSchema:'Reader ID unavailable');
   text('details','Storage: '+(state.storageReady?'ready':'unavailable')+' · Secure RNG: '+(state.rngReady?'ready':'unavailable')+' · '+(state.supportedReader?'PN532':'Unsupported reader'));
+  const kib=n=>Number.isFinite(n)?Math.round(n/1024)+' KiB':'—';
+  text('memory','Heap: '+kib(state.heapFree)+' free · '+kib(state.heapMinimum)+' minimum · '+kib(state.heapLargestInternal)+' largest internal block');
   text('countdown',phase===1?'Inspect a blank card within '+state.pendingSeconds+' s.':phase===2?'Confirm within '+state.pendingSeconds+' s; no writes yet.':phase===3?'Write window: '+state.pendingSeconds+' s. One attempt only.':'Present the prepared card within '+state.pendingSeconds+' s. One authentication attempt; remove it afterward.');
   if(!state.cards.length)cards.append(node('p','No cards registered.','muted'));
   for(const card of state.cards){

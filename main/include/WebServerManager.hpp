@@ -221,6 +221,7 @@ private:
   std::atomic<uint64_t> m_wsFrameDropped{0};
   uint64_t m_lastReportedWsFrameDropped{0};
   std::atomic<bool> m_otaInProgress{false};
+  std::atomic<bool> m_otaCancelRequested{false};
   bool m_isInitialized{false};
   std::atomic<bool> m_httpsActive{false};
 

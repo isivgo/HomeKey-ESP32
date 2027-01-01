@@ -18,6 +18,7 @@
 #include "NfcManager.hpp"
 #include "DesfireManager.hpp"
 #include "DesfireAdminPage.hpp"
+#include "OtaPolicy.hpp"
 #include "ReaderDataManager.hpp"
 #include "cJSON.h"
 #include "config.hpp"
@@ -34,6 +35,7 @@
 #include "loggable.hpp"
 #include "portmacro.h"
 #include "sodium/randombytes.h"
+#include "sodium/utils.h"
 #include <LittleFS.h>
 #include <algorithm>
 #include <array>
@@ -44,6 +46,7 @@
 #include <dirent.h>
 #include <esp_app_desc.h>
 #include <mutex>
+#include <new>
 #include <esp_tls_crypto.h>
 #include <stdbool.h>
 #include <string>
@@ -255,6 +258,7 @@ bool WebServerManager::heapGuardOk(httpd_req_t *req, bool otherActive,
 void WebServerManager::begin() {
   ESP_LOGI(TAG, "Initializing...");
   m_httpsActive = false;
+  m_otaCancelRequested = false;
 
   std::vector<uint8_t> sessionIdBytes(32);
   randombytes_buf(sessionIdBytes.data(), sessionIdBytes.size());
@@ -363,7 +367,18 @@ BaseType_t task;
  */
 void WebServerManager::end() {
   ESP_LOGI(TAG, "Ending WebServerManager...");
+  m_otaCancelRequested = true;
   m_httpsActive = false;
+  // The asynchronous upload owns its request and uses the WS queue. Let it
+  // abort before freeing server resources on a network/AP transition.
+  const int64_t stopDeadline = esp_timer_get_time() + 30LL * 1000000;
+  while (m_otaInProgress.load()) {
+    if (esp_timer_get_time() >= stopDeadline) {
+      ESP_LOGE(TAG, "OTA task did not stop; restarting rather than freeing a live request");
+      esp_restart();
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
   desfire::Manager::instance().lockVault(false);
 
   if(!m_isInitialized) return;
@@ -412,7 +427,7 @@ bool WebServerManager::basicAuth(httpd_req_t* req){
     return true;
   }
   size_t hdr_len = httpd_req_get_hdr_value_len(req, "Authorization");
-  if(!(hdr_len > 0)){
+  if(hdr_len == 0 || hdr_len > 1024){
     ESP_LOGD(TAG, "Authorization data not provided");
     return false;
   }
@@ -424,17 +439,38 @@ bool WebServerManager::basicAuth(httpd_req_t* req){
   const auto& cred = m_configManager.getConfig<espConfig::misc_config_t>();
   std::scoped_lock lock(m_authDigestMutex);
   if (!m_authDigestValid || m_authDigestUser != cred.webUsername || m_authDigestPass != cred.webPassword) {
-    const std::string userpass = fmt::format("{}:{}", cred.webUsername, cred.webPassword);
+    std::string userpass = fmt::format("{}:{}", cred.webUsername, cred.webPassword);
     size_t n = 0;
-    esp_crypto_base64_encode(NULL, 0, &n, (const uint8_t*)userpass.c_str(), userpass.size());
+    esp_crypto_base64_encode(NULL, 0, &n, (const uint8_t*)userpass.data(), userpass.size());
+    if (!n || n > 1024) {
+      desfire::wipe(userpass.data(), userpass.size());
+      desfire::wipe(authReq.data(), authReq.size());
+      return false;
+    }
+    desfire::wipe(m_authDigest.data(), m_authDigest.size());
     m_authDigest = "Basic ";
-    m_authDigest.resize(6+n);
-    esp_crypto_base64_encode((uint8_t *)m_authDigest.data() + 6, m_authDigest.size(), &n, (const uint8_t *)userpass.c_str(), userpass.size());
+    m_authDigest.resize(6 + n);
+    const size_t capacity = n;
+    const auto encoded = esp_crypto_base64_encode((uint8_t*)m_authDigest.data() + 6, capacity, &n,
+                                                    (const uint8_t*)userpass.data(), userpass.size());
+    desfire::wipe(userpass.data(), userpass.size());
+    if (encoded != 0 || n >= capacity) {
+      desfire::wipe(m_authDigest.data(), m_authDigest.size());
+      m_authDigestValid = false;
+      desfire::wipe(authReq.data(), authReq.size());
+      return false;
+    }
+    m_authDigest.resize(6 + n); // n excludes the terminating NUL on success
+    desfire::wipe(m_authDigestUser.data(), m_authDigestUser.size());
+    desfire::wipe(m_authDigestPass.data(), m_authDigestPass.size());
     m_authDigestUser = cred.webUsername;
     m_authDigestPass = cred.webPassword;
     m_authDigestValid = true;
   }
-  return authReq == m_authDigest;
+  const bool matches = hdr_len == m_authDigest.size() &&
+      sodium_memcmp(authReq.data(), m_authDigest.data(), hdr_len) == 0;
+  desfire::wipe(authReq.data(), authReq.size());
+  return matches;
 }
 
 // ============================================================================
@@ -607,6 +643,10 @@ esp_err_t WebServerManager::handleDesfireCards(httpd_req_t *req) {
   if (!requireDesfireAdmin(req, instance)) return ESP_OK;
   const auto state = desfire::Manager::instance().snapshot();
   JsonBuilder data = JsonBuilder::object();
+  data.addBool("otaInProgress", instance->m_otaInProgress.load());
+  data.addNumber("heapFree", esp_get_free_heap_size());
+  data.addNumber("heapMinimum", esp_get_minimum_free_heap_size());
+  data.addNumber("heapLargestInternal", heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
   data.addBool("storageReady", state.storageReady);
   data.addBool("rngReady", state.rngReady);
   data.addBool("mqttEnabled", state.mqttEnabled);
@@ -907,6 +947,8 @@ esp_err_t WebServerManager::handleStaticFiles(httpd_req_t *req) {
   if(!instance->basicAuth(req)){
     return sendAuthFailure(req);
   }
+  if (instance->m_otaInProgress.load())
+    return sendJsonError(req, "OTA in progress", "503 Service Unavailable");
   const char *last_slash = strrchr(req->uri, '/');
   const char *filename = last_slash ? last_slash + 1 : req->uri;
   std::string filepath = req->uri;
@@ -1005,6 +1047,8 @@ esp_err_t WebServerManager::handleRootOrHash(httpd_req_t *req) {
   if(!instance->basicAuth(req)){
     return sendAuthFailure(req);
   }
+  if (instance->m_otaInProgress.load())
+    return sendJsonError(req, "OTA in progress", "503 Service Unavailable");
   std::string sessionCookie;
   if(err != ESP_OK || instance->m_sessionId.compare(sessionId) != 0){
     sessionCookie = fmt::format("sessionId={};", instance->m_sessionId);
@@ -1013,8 +1057,14 @@ esp_err_t WebServerManager::handleRootOrHash(httpd_req_t *req) {
 
   File file = LittleFS.open("/index.html.gz", "r");
   if (!file) {
-    httpd_resp_send_404(req);
-    return ESP_FAIL;
+    // Preserve a diagnostic path even if the single web-filesystem update
+    // was interrupted. Do not format the partition or open an unauthenticated
+    // updater. The authenticated OTA endpoint is independent of LittleFS.
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, "<!doctype html><meta charset=utf-8><title>HomeKey recovery</title>"
+      "<h1>HomeKey: web files unavailable</h1><p>Restore the matching full littlefs.bin using the documented HTTPS OTA procedure. "
+      "Do not erase NVS or flash a factory image.</p><p><a href='/desfire-admin'>DESFire administration</a></p>");
   }
   httpd_resp_set_type(req, "text/html");
   httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
@@ -2637,57 +2687,46 @@ void WebServerManager::statusTimerCallback(void *arg) {
 
 esp_err_t WebServerManager::handleOTAUpload(httpd_req_t *req) {
   WebServerManager *instance = getInstance(req);
-  if (!instance->basicAuth(req)) {
-    return sendAuthFailure(req);
+  if (!instance) return httpd_resp_send_500(req);
+  // OTA is administrative and can replace the entire access-control firmware.
+  // The original v0.9 updater remains the migration path; RC updates require
+  // verified HTTPS in the client and a strong configured web password.
+  const auto& config = instance->m_configManager.getConfig<espConfig::misc_config_t>();
+  if (!instance->m_httpsActive || !config.webAuthEnabled ||
+      config.webUsername.empty() || config.webPassword.size() < 12 ||
+      config.webPassword == WEB_AUTH_PASSWORD)
+    return sendJsonError(req, "OTA requires active HTTPS and strong web authentication", "403 Forbidden");
+  if (!instance->basicAuth(req)) return sendAuthFailure(req);
+  char contentType[48]{};
+  if (httpd_req_get_hdr_value_str(req, "Content-Type", contentType, sizeof(contentType)) != ESP_OK ||
+      strcmp(contentType, "application/octet-stream") != 0)
+    return sendJsonError(req, "Expected application/octet-stream", "415 Unsupported Media Type");
+
+  const auto kind = ota_policy::kind(req->uri);
+  if (kind == ota_policy::Kind::Invalid)
+    return sendJsonError(req, "Unknown OTA path", "404 Not Found");
+  const auto uploadType = kind == ota_policy::Kind::Firmware ? OTAUploadType::FIRMWARE : OTAUploadType::LITTLEFS;
+  const esp_partition_t* target = nullptr;
+  if (uploadType == OTAUploadType::FIRMWARE) {
+    const auto* running = esp_ota_get_running_partition();
+    target = esp_ota_get_next_update_partition(nullptr);
+    if (!running || !target || target->address == running->address)
+      return sendJsonError(req, "Inactive OTA partition unavailable", "409 Conflict");
+  } else {
+    target = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "spiffs");
+    if (!target) return sendJsonError(req, "No LittleFS partition", "409 Conflict");
   }
-  
-  if (req->content_len == 0) {
-    httpd_resp_set_status(req, "400 Bad Request");
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"Invalid request\"}");
-    return ESP_OK;
-  }
+  if (!ota_policy::sizeOk(kind, req->content_len, target->size))
+    return sendJsonError(req, "Invalid OTA image size for destination partition", "413 Payload Too Large");
 
   bool expected = false;
-  if (!instance->m_otaInProgress.compare_exchange_strong(expected, true)) {
-    httpd_resp_set_status(req, "409 Conflict");
-    httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"OTA in progress\"}");
-    return ESP_OK;
-  }
-
-  desfire::Manager::instance().lockVault();
-  char *type = strrchr(req->uri, '/');
-  OTAUploadType uploadType = (type && strncmp(type + 1, "littlefs", 8) == 0)
-                                 ? OTAUploadType::LITTLEFS
-                                 : OTAUploadType::FIRMWARE;
-
- auto app_part =  esp_ota_get_running_partition();
-  if (uploadType == OTAUploadType::FIRMWARE && req->content_len > app_part->size) {
-    ESP_LOGE(TAG, "OTA size %zu > max %zu", req->content_len, app_part->size);
+  if (instance->m_otaCancelRequested.load())
+    return sendJsonError(req, "Web server stopping", "503 Service Unavailable");
+  if (!instance->m_otaInProgress.compare_exchange_strong(expected, true))
+    return sendJsonError(req, "OTA in progress", "409 Conflict");
+  if (instance->m_otaCancelRequested.load()) {
     instance->m_otaInProgress = false;
-    httpd_resp_set_status(req, "413 Payload Too Large");
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"Firmware too large\"}");
-    return ESP_OK;
-  }
-  auto fs_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "spiffs");
-  if (uploadType == OTAUploadType::LITTLEFS) {
-    if (!fs_part) {
-      ESP_LOGE(TAG, "No LittleFS (spiffs) partition found");
-      instance->m_otaInProgress = false;
-      httpd_resp_set_status(req, "500 Internal Server Error");
-      httpd_resp_set_type(req, "application/json");
-      httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"No LittleFS partition\"}");
-      return ESP_OK;
-    }
-    if (req->content_len > fs_part->size) {
-      ESP_LOGE(TAG, "OTA size %zu > max %zu", req->content_len, fs_part->size);
-      instance->m_otaInProgress = false;
-      httpd_resp_set_status(req, "413 Payload Too Large");
-      httpd_resp_set_type(req, "application/json");
-      httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"LittleFS too large\"}");
-      return ESP_OK;
-    }
+    return sendJsonError(req, "Web server stopping", "503 Service Unavailable");
   }
 
   bool skipReboot = false;
@@ -2707,8 +2746,21 @@ esp_err_t WebServerManager::handleOTAUpload(httpd_req_t *req) {
     return ESP_OK;
   }
 
-  OTAParams *params = new OTAParams{reqCopy, instance, uploadType, skipReboot, req->content_len, new OTAState()};
-  params->state->inProgress = true;
+  auto* state = new (std::nothrow) OTAState();
+  auto* params = state ? new (std::nothrow) OTAParams{reqCopy, instance, uploadType, skipReboot, req->content_len, state} : nullptr;
+  if (!params) {
+    delete state;
+    sendJsonError(reqCopy, "Insufficient memory for OTA", "503 Service Unavailable");
+    httpd_req_async_handler_complete(reqCopy);
+    instance->m_otaInProgress = false;
+    return ESP_OK;
+  }
+  state->inProgress = true;
+  if (uploadType == OTAUploadType::FIRMWARE) state->updatePartition = target;
+  else state->littlefsPartition = target;
+  // Do not change an operator's intentional pause. HA cannot recover while
+  // the OTA gate is held, but will recover automatically after a failed upload.
+  desfire::Manager::instance().lockVault(false);
 
 BaseType_t task;
 #ifndef CONFIG_FREERTOS_UNICORE
@@ -2743,8 +2795,7 @@ void WebServerManager::otaTask(void *pvParameters) {
   params->state->error.clear();
 
   params->state->handle = 0;
-  params->state->updatePartition = nullptr;
-  params->state->littlefsPartition = nullptr;
+  bool fsUnmounted = false;
 
   ESP_LOGI(TAG, "Starting OTA task. Type: %d, Size: %zu", (int)params->uploadType, params->contentLength);
 
@@ -2755,9 +2806,15 @@ void WebServerManager::otaTask(void *pvParameters) {
     goto error;
   }
 
+  if (instance->m_otaCancelRequested.load()) {
+    params->state->error = "OTA cancelled: web server stopping";
+    goto error;
+  }
   if (params->uploadType == OTAUploadType::FIRMWARE) {
-    params->state->updatePartition = esp_ota_get_next_update_partition(NULL);
-    if (!params->state->updatePartition) {
+    const auto* running = esp_ota_get_running_partition();
+    if (!running || !params->state->updatePartition ||
+        params->state->updatePartition->address == running->address ||
+        !ota_policy::sizeOk(ota_policy::Kind::Firmware, params->contentLength, params->state->updatePartition->size)) {
        params->state->error = "No OTA partition";
        goto error;
     }
@@ -2766,73 +2823,95 @@ void WebServerManager::otaTask(void *pvParameters) {
        goto error;
     }
   } else {
-    params->state->littlefsPartition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "spiffs");
     if (!params->state->littlefsPartition) {
       params->state->error = "No LittleFS partition";
       goto error;
     }
-    if (params->contentLength > params->state->littlefsPartition->size) {
+    if (!ota_policy::sizeOk(ota_policy::Kind::LittleFS, params->contentLength, params->state->littlefsPartition->size)) {
       params->state->error = "Image too large";
       goto error;
     }
-    LittleFS.end();
-    if (esp_partition_erase_range(params->state->littlefsPartition, 0, params->state->littlefsPartition->size) != ESP_OK) {
-      params->state->error = "Erase failed";
-      goto error;
-    }
+    // Erase only after a nonempty first block was received below.
+    // LittleFS has one partition: interruption during flash writes still
+    // requires restoring the matching full image.
   }
 
   {
     size_t remaining = params->contentLength;
     size_t last_broadcast = 0;
     int received;
+    const int64_t start = esp_timer_get_time();
+    int64_t lastProgress = start;
     while (remaining > 0) {
-        received = httpd_req_recv(req, buffer, std::min(remaining, buffer_size));
-        if (received < 0) {
-            if (received == HTTPD_SOCK_ERR_TIMEOUT) {
-                continue;
-            }
-            params->state->error = "Receive error";
+        if (instance->m_otaCancelRequested.load() || ota_policy::expired(start, lastProgress, esp_timer_get_time())) {
+            params->state->error = "OTA cancelled or receive deadline exceeded";
             goto error;
         }
-        
-        if (received > 0) {
-            if (params->uploadType == OTAUploadType::FIRMWARE) {
-                if (esp_ota_write(params->state->handle, buffer, received) != ESP_OK) {
-                    params->state->error = "Write error";
-                    goto error;
-                }
-            } else {
-                if (esp_partition_write(params->state->littlefsPartition, params->state->writtenBytes, buffer, received) != ESP_OK) {
-                    params->state->error = "Write error";
-                    goto error;
-                }
-            }
-            params->state->writtenBytes += received;
-            remaining -= received;
-            
-            if ((params->state->writtenBytes - last_broadcast) >= std::max(params->contentLength / 20, (size_t)1) || remaining == 0) {
-                instance->broadcastOTAStatus(*params->state);
-                last_broadcast = params->state->writtenBytes;
-            }
-        } else {
-            params->state->error = "Received empty payload, aborting";
+        received = httpd_req_recv(req, buffer, std::min(remaining, buffer_size));
+        if (instance->m_otaCancelRequested.load() || ota_policy::expired(start, lastProgress, esp_timer_get_time())) {
+            params->state->error = "OTA cancelled or receive deadline exceeded";
             goto error;
+        }
+        if (received == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (received <= 0 || static_cast<size_t>(received) > std::min(remaining, buffer_size)) {
+            params->state->error = "Incomplete OTA payload";
+            goto error;
+        }
+        lastProgress = esp_timer_get_time();
+        if (params->uploadType == OTAUploadType::LITTLEFS && !fsUnmounted) {
+          LittleFS.end();
+          fsUnmounted = true;
+          if (esp_partition_erase_range(params->state->littlefsPartition, 0, params->state->littlefsPartition->size) != ESP_OK) {
+            params->state->error = "Erase failed";
+            goto error;
+          }
+        }
+        if (params->uploadType == OTAUploadType::FIRMWARE) {
+          if (esp_ota_write(params->state->handle, buffer, received) != ESP_OK) {
+            params->state->error = "Firmware write error";
+            goto error;
+          }
+        } else if (esp_partition_write(params->state->littlefsPartition, params->state->writtenBytes, buffer, received) != ESP_OK) {
+          params->state->error = "LittleFS write error";
+          goto error;
+        }
+        params->state->writtenBytes += received;
+        remaining -= received;
+        if ((params->state->writtenBytes - last_broadcast) >= std::max(params->contentLength / 20, (size_t)1) || remaining == 0) {
+          instance->broadcastOTAStatus(*params->state);
+          last_broadcast = params->state->writtenBytes;
         }
     }
   }
 
+  if (instance->m_otaCancelRequested.load()) {
+    params->state->error = "OTA cancelled: web server stopping";
+    goto error;
+  }
   if (params->uploadType == OTAUploadType::FIRMWARE) {
-    if (esp_ota_end(params->state->handle) != ESP_OK || esp_ota_set_boot_partition(params->state->updatePartition) != ESP_OK) {
-        params->state->error = "End/SetBoot failed";
-        goto error;
+    const esp_err_t ended = esp_ota_end(params->state->handle);
+    params->state->handle = 0; // IDF frees the handle on ALL esp_ota_end returns
+    if (ended != ESP_OK) {
+      params->state->error = "Firmware validation failed";
+      goto error;
+    }
+    esp_app_desc_t incoming{};
+    if (esp_ota_get_partition_description(params->state->updatePartition, &incoming) != ESP_OK ||
+        strncmp(incoming.project_name, esp_app_get_description()->project_name, sizeof(incoming.project_name)) != 0) {
+      params->state->error = "Firmware project mismatch";
+      goto error;
+    }
+    if (esp_ota_set_boot_partition(params->state->updatePartition) != ESP_OK) {
+      params->state->error = "Set boot partition failed";
+      goto error;
     }
   } else if (params->uploadType == OTAUploadType::LITTLEFS) {
-    if(!LittleFS.begin()) {
+    if(!LittleFS.begin(false)) {
       ESP_LOGE(TAG, "Failed to remount LittleFS after OTA");
       params->state->error = "LittleFS remount failed after OTA";
       goto error;
     }
+    fsUnmounted = false;
   }
 
   {
@@ -2842,7 +2921,8 @@ void WebServerManager::otaTask(void *pvParameters) {
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, "{\"success\":true,\"message\":\"Update Complete\"}");
     httpd_req_async_handler_complete(req);
-    instance->m_otaInProgress = false;
+    // Hold the DESFire gate until the imminent reboot.
+    if (!shouldReboot) instance->m_otaInProgress = false;
 
     if (buffer) free(buffer);
     delete params->state;
@@ -2861,6 +2941,7 @@ error:
   params->state->inProgress = false;
   instance->broadcastOTAStatus(*params->state);
   if (params->state->handle) esp_ota_abort(params->state->handle);
+  if (fsUnmounted) LittleFS.begin(false); // never format automatically
   if (buffer) free(buffer);
   
   httpd_resp_set_type(req, "application/json");

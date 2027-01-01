@@ -391,13 +391,14 @@ void NfcManager::handleTagPresence(const std::vector<uint8_t>& uid, const std::a
     // top of the reader's frame buffers, and an overflow here would look
     // exactly like the observed symptom: a reboot part-way through a
     // transaction. Reported every time so a downward trend is visible.
-    const UBaseType_t stackFreeWords = uxTaskGetStackHighWaterMark(nullptr);
-    if (stackFreeWords < 512) {
+    // ESP-IDF returns bytes, unlike vanilla FreeRTOS.
+    const UBaseType_t stackFreeBytes = uxTaskGetStackHighWaterMark(nullptr);
+    if (stackFreeBytes < 512) {
       ESP_LOGW(TAG, "nfc task stack headroom LOW: %u bytes free",
-               (unsigned)(stackFreeWords * sizeof(StackType_t)));
+               (unsigned)stackFreeBytes);
     } else {
       ESP_LOGD(TAG, "nfc task stack headroom: %u bytes free",
-               (unsigned)(stackFreeWords * sizeof(StackType_t)));
+               (unsigned)stackFreeBytes);
     }
     ESP_LOGD(TAG, "heap: %u free, %u min-ever", (unsigned)esp_get_free_heap_size(),
              (unsigned)esp_get_minimum_free_heap_size());

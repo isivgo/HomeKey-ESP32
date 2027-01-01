@@ -21,7 +21,7 @@ class Element {
 function setup(protocol){
   const elements=new Map([...header.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],new Element()]));
   const requests=[], downloads=[];
-  const data={storageReady:true,rngReady:true,vaultExists:true,vaultUnlocked:true,legacyPresent:false,supportedReader:true,pendingSeconds:0,status:'Ready',mqttEnabled:false,mqttReady:true,mqttConnected:true,mqttVerifiedTransport:true,clockReady:true,mqttTopic:'ESP_test/desfire/auth',mqttReaderId:'test-reader',eventSchema:2,cards:[
+  const data={otaInProgress:false,heapFree:128*1024,heapMinimum:64*1024,heapLargestInternal:32*1024,storageReady:true,rngReady:true,vaultExists:true,vaultUnlocked:true,legacyPresent:false,supportedReader:true,pendingSeconds:0,status:'Ready',mqttEnabled:false,mqttReady:true,mqttConnected:true,mqttVerifiedTransport:true,clockReady:true,mqttTopic:'ESP_test/desfire/auth',mqttReaderId:'test-reader',eventSchema:2,cards:[
     {uid:'04010203040506',label:'<b>Untrusted name</b>',persistent:false,revoked:false}
   ]};
   const context=vm.createContext({
@@ -53,6 +53,7 @@ assert.equal(elements.get('enrollPanel').hidden,false);
 assert.equal(elements.get('enableMqtt').disabled,true);
 assert.equal(elements.get('mqttTopic').textContent,'Topic: ESP_test/desfire/auth');
 assert.equal(elements.get('mqttReader').textContent,'Reader ID: test-reader · Event schema: 2');
+assert.equal(elements.get('memory').textContent,'Heap: 128 KiB free · 64 KiB minimum · 32 KiB largest internal block');
 assert.equal(elements.get('cards').children[0].children[0].children[0].textContent,'<b>Untrusted name</b>');
 elements.get('label').value='Test';
 elements.get('aid').value='010203';

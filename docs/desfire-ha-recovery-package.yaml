@@ -54,6 +54,7 @@ automation:
           {% set state = content.get('data', {}) if content is mapping else {} %}
           {{ response.get('status') == 200 and content is mapping
              and content.get('success') == true
+             and state.get('otaInProgress') == false
              and state.get('vaultExists') == true
              and state.get('autoPaused') == false
              and state.get('reviewRequired') == false

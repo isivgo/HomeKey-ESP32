@@ -136,7 +136,15 @@ int main(int argc, char** argv) {
         sinkReady=false;event=tap();assert(!manager.claimAccess(event.id,event.uid));sinkReady=true;
         event=tap();assert(manager.setMqttEnabled(false)==nullptr);assert(!manager.claimAccess(event.id,event.uid));
         assert(manager.setMqttEnabled(true)==nullptr);assert(!manager.claimAccess(event.id,event.uid));
-        event=tap();manager.lockVault();assert(!manager.claimAccess(event.id,event.uid));
+        // OTA maintenance invalidates pending grants without forcing manual recovery.
+        event=tap();manager.lockVault(false);assert(!manager.claimAccess(event.id,event.uid));
+        assert(!manager.snapshot().autoPaused && !manager.snapshot().vaultUnlocked);
+        assert(manager.autoUnlockVault(vault)==nullptr);
+        assert(!manager.claimAccess(event.id,event.uid));
+        // Explicit operator pause survives the same maintenance operation.
+        event=tap();manager.lockVault();manager.lockVault(false);
+        assert(manager.snapshot().autoPaused && manager.autoUnlockVault(vault)!=nullptr);
+        assert(!manager.claimAccess(event.id,event.uid));
         assert(manager.unlockVault(vault)==nullptr && manager.setMqttEnabled(true)==nullptr);
         assert(!manager.claimAccess(event.id,event.uid));
         event=tap();assert(manager.stage(volatileCard)==nullptr);assert(!manager.claimAccess(event.id,event.uid));

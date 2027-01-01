@@ -1,4 +1,7 @@
-# Home Assistant access integration — 0.9.7 (development / bench only)
+# Home Assistant access integration — schema 2 (0.9.7 / 1.0.0-rc.1)
+
+For the release candidate, first read the [migration guide](1.0.0-rc.1-installation.md).
+The updated recovery package requires the RC firmware OTA status field.
 
 **Do not install this on a working access reader before the physical checklist
 passes.** The firmware still does not actuate any physical lock for DESFire.

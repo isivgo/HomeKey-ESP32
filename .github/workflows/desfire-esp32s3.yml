@@ -28,6 +28,14 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Verify the original v0.9 flash layout and OTA policy
+        run: |
+          test "$(git hash-object with_ota.csv)" = e99876dfe88f9f9f91eebb461b84012774e75378
+          test "$(git hash-object sdkconfig.defaults)" = 6c575fa3e211c7790751e8a89911bf41336d63e6
+          c++ -std=c++17 -Wall -Wextra -Werror -I main/include tests/ota_policy_test.cpp -o /tmp/ota_policy_test
+          /tmp/ota_policy_test
+          python3 tests/verify_ota_release_test.py
+
       - name: Run DESFire host tests
         run: |
           c++ -std=c++17 -Wall -Wextra -Werror -I main/include \
@@ -135,7 +143,7 @@ jobs:
             fi
           done
 
-      - name: Verify target and package experimental binaries
+      - name: Verify target, original partition map and matching RC binaries
         run: |
           set -euo pipefail
           grep -qx 'CONFIG_IDF_TARGET="esp32s3"' sdkconfig
@@ -147,6 +155,7 @@ jobs:
           test -s build/HomeKey-ESP32.bin
           test -s build/merged-binary.bin
           mkdir -p firmware
+          python3 tools/verify_ota_release.py --build build --output firmware/OTA-COMPATIBILITY.json
           cp build/HomeKey-ESP32.bin firmware/esp32s3.firmware.ota.bin
           cp build/merged-binary.bin firmware/esp32s3.firmware.factory.bin
           # The static IPv4 settings require the matching web UI partition.
@@ -158,7 +167,8 @@ jobs:
             echo "idf=v5.5.5"
             echo "flash_layout=4MB upstream with_ota.csv"
             echo "flash_encryption=disabled"
-            echo "distribution=experimental; bench test only"
+            echo "version=1.0.0-rc.1"
+            echo "distribution=release candidate; bench test only"
           } > firmware/BUILD.txt
           (cd firmware && sha256sum *.bin > SHA256SUMS.txt)
 
