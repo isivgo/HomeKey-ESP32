@@ -36,6 +36,8 @@
 #include "portmacro.h"
 #include "sodium/randombytes.h"
 #include "sodium/utils.h"
+#include "sodium/crypto_hash_sha256.h"
+#include "nvs.h"
 #include <LittleFS.h>
 #include <algorithm>
 #include <array>
@@ -275,8 +277,14 @@ void WebServerManager::begin() {
   bool isApMode = (wifiErr == ESP_OK && (currentMode == WIFI_MODE_AP || currentMode == WIFI_MODE_APSTA));
   bool isHttpsActive = !isApMode && shouldEnableHttps();
 
+  // Never downgrade to HTTP during a certificate trial.
+  if (!m_tlsTrialCert.empty() && !isHttpsActive) {
+    ESP_LOGW(TAG, "TLS trial unavailable; recovering previous certificate");
+    esp_restart();
+    return;
+  }
   httpd_ssl_config_t ssl_config = HTTPD_SSL_CONFIG_DEFAULT();
-  ssl_config.httpd.max_uri_handlers = 22;
+  ssl_config.httpd.max_uri_handlers = 24;
   ssl_config.httpd.max_open_sockets = 4;
   ssl_config.httpd.stack_size = 8192;
   ssl_config.httpd.uri_match_fn = httpd_uri_match_wildcard;
@@ -293,8 +301,9 @@ void WebServerManager::begin() {
   if (isHttpsActive) {
     const auto& httpsCerts = m_configManager.getHttpsCertsConfig();
     if (!httpsCerts.serverCert.empty() && !httpsCerts.privateKey.empty()) {
-      ssl_config.servercert = reinterpret_cast<const uint8_t *>(httpsCerts.serverCert.c_str());
-      ssl_config.servercert_len = httpsCerts.serverCert.length() + 1;
+      const auto& selectedCert = m_tlsTrialCert.empty() ? httpsCerts.serverCert : m_tlsTrialCert;
+      ssl_config.servercert = reinterpret_cast<const uint8_t *>(selectedCert.c_str());
+      ssl_config.servercert_len = selectedCert.length() + 1;
       ssl_config.prvtkey_pem = reinterpret_cast<const uint8_t *>(httpsCerts.privateKey.c_str());
       ssl_config.prvtkey_len = httpsCerts.privateKey.length() + 1;
       if (!httpsCerts.caCert.empty()) {
@@ -311,6 +320,10 @@ void WebServerManager::begin() {
     ESP_LOGI(TAG, "HTTP server started, free heap: %zu", esp_get_free_heap_size());
   } else {
     ESP_LOGE(TAG, "Failed to start HTTP server");
+    if (!m_tlsTrialCert.empty()) {
+      esp_restart();
+      return;
+    }
     ssl_config.transport_mode = HTTPD_SSL_TRANSPORT_INSECURE;
     if (httpd_ssl_start(&m_server, &ssl_config) == ESP_OK) {
       ESP_LOGI(TAG, "HTTP server started (INSECURE)");
@@ -552,6 +565,8 @@ void WebServerManager::setupRoutes() {
       {"/ota/*", HTTP_POST, handleOTAUpload, this},
 
       // Certificate endpoints
+      {"/tls-renew", HTTP_GET, handleTlsRenewal, this},
+      {"/tls-renew", HTTP_POST, handleTlsRenewal, this},
       {"/certificates", HTTP_POST, handleCertificateUpload, this},
       {"/certificates", HTTP_GET, handleCertificateStatus, this},
       {"/certificates", HTTP_DELETE, handleCertificateDelete, this},
@@ -1278,6 +1293,8 @@ esp_err_t WebServerManager::handleGetEthConfig(httpd_req_t *req) {
  */
 esp_err_t WebServerManager::handleSaveConfig(httpd_req_t *req) {
   WebServerManager *instance = getInstance(req);
+  if (!instance) return httpd_resp_send_500(req);
+  if (instance->tlsChangesBlocked()) return sendJsonError(req, "TLS renewal in progress", "409 Conflict");
   if(!instance->basicAuth(req)){
     return sendAuthFailure(req);
   }
@@ -1673,6 +1690,8 @@ bool WebServerManager::validateRequest(httpd_req_t *req, cJSON *currentData, cJS
 
 esp_err_t WebServerManager::handleClearConfig(httpd_req_t *req) {
   WebServerManager *instance = getInstance(req);
+  if (!instance) return httpd_resp_send_500(req);
+  if (instance->tlsChangesBlocked()) return sendJsonError(req, "TLS renewal in progress", "409 Conflict");
   if(!instance->basicAuth(req)){
     return sendAuthFailure(req);
   }
@@ -2688,6 +2707,7 @@ void WebServerManager::statusTimerCallback(void *arg) {
 esp_err_t WebServerManager::handleOTAUpload(httpd_req_t *req) {
   WebServerManager *instance = getInstance(req);
   if (!instance) return httpd_resp_send_500(req);
+  if (instance->tlsChangesBlocked()) return sendJsonError(req, "TLS renewal in progress", "409 Conflict");
   // OTA is administrative and can replace the entire access-control firmware.
   // The original v0.9 updater remains the migration path; RC updates require
   // verified HTTPS in the client and a strong configured web password.
@@ -2998,8 +3018,222 @@ void WebServerManager::broadcastOTAStatus(const OTAState& state) {
 // Certificate Handlers
 // ============================================================================
 
+// Certificate renewal journal: 'S'+PEM is staged, 'T' means a trial already
+// started, 'C' confirmed and 'R' rolled back. The normal HTTPSDATA blob
+// remains untouched until explicit confirmation over the trial TLS server.
+namespace {
+constexpr char kRenewNs[] = "tls_renew";
+constexpr char kRenewKey[] = "pending";
+
+bool storeRenewal(const std::string& record) {
+  nvs_handle_t nvs;
+  if (nvs_open(kRenewNs, NVS_READWRITE, &nvs) != ESP_OK) return false;
+  auto err = nvs_set_blob(nvs, kRenewKey, record.data(), record.size());
+  if (err == ESP_OK) err = nvs_commit(nvs);
+  nvs_close(nvs);
+  return err == ESP_OK;
+}
+
+std::string readRenewal() {
+  nvs_handle_t nvs;
+  if (nvs_open(kRenewNs, NVS_READONLY, &nvs) != ESP_OK) return {};
+  size_t len = 0;
+  std::string record;
+  if (nvs_get_blob(nvs, kRenewKey, nullptr, &len) == ESP_OK &&
+      len > 0 && len <= tls_renewal::kMaxPem + 1) {
+    record.resize(len);
+    if (nvs_get_blob(nvs, kRenewKey, record.data(), &len) != ESP_OK) record.clear();
+  }
+  nvs_close(nvs);
+  return record;
+}
+
+std::string pemToken(const std::string& pem) {
+  if (pem.empty()) return {};
+  unsigned char digest[crypto_hash_sha256_BYTES];
+  crypto_hash_sha256(digest, reinterpret_cast<const unsigned char*>(pem.data()), pem.size());
+  char hex[crypto_hash_sha256_BYTES * 2 + 1];
+  sodium_bin2hex(hex, sizeof(hex), digest, sizeof(digest));
+  return std::string(hex);
+}
+
+const char* phaseName(tls_renewal::Phase p) {
+  using P = tls_renewal::Phase;
+  switch (p) {
+    case P::Staged: return "staged";
+    case P::Trial: return "trial";
+    case P::Confirmed: return "confirmed";
+    case P::Rollback: return "rollback";
+    default: return "idle";
+  }
+}
+}
+
+void WebServerManager::prepareTlsRenewal() {
+  std::scoped_lock lock(m_tlsMutex);
+  const auto saved = readRenewal();
+  if (saved.empty()) return;
+  if (saved == "C") {
+    m_tlsLast = "confirmed";
+    return;
+  }
+  if (saved == "R") {
+    m_tlsLast = "rolled_back";
+    return;
+  }
+  // An interrupted trial must never be attempted again automatically.
+  if (saved[0] != 'S' || saved.size() <= 1 ||
+      !m_configManager.validateHttpsRenewal(saved.substr(1), false) ||
+      !storeRenewal("T")) {
+    storeRenewal("R");
+    m_tlsLast = "rolled_back";
+    ESP_LOGW(TAG, "Unconfirmed TLS trial discarded; using saved certificate");
+    return;
+  }
+  m_tlsTrialCert = saved.substr(1);
+  m_tlsToken = pemToken(m_tlsTrialCert);
+  m_tlsPhase = tls_renewal::Phase::Trial;
+  m_tlsDeadline = esp_timer_get_time() + tls_renewal::kTrialUs;
+  m_tlsLast = "trial";
+  ESP_LOGI(TAG, "TLS trial prepared; previous certificate remains saved");
+  // A separate watchdog also covers network setup or HomeSpan poll delays.
+  if (!startTlsWatchdog()) {
+    storeRenewal("R");
+    m_tlsTrialCert.clear();
+    m_tlsToken.clear();
+    m_tlsPhase = tls_renewal::Phase::Idle;
+    m_tlsLast = "rolled_back";
+  }
+}
+
+bool WebServerManager::startTlsWatchdog() {
+  if (m_tlsWatchdog) return true;
+  esp_timer_create_args_t args = {};
+  args.callback = [](void* arg) {
+    static_cast<WebServerManager*>(arg)->serviceTlsRenewal();
+  };
+  args.arg = this;
+  args.name = "tls_renewal";
+  if (esp_timer_create(&args, &m_tlsWatchdog) != ESP_OK) return false;
+  if (esp_timer_start_periodic(m_tlsWatchdog, 1000000) != ESP_OK) {
+    esp_timer_delete(m_tlsWatchdog);
+    m_tlsWatchdog = nullptr;
+    return false;
+  }
+  return true;
+}
+
+bool WebServerManager::tlsChangesBlocked() {
+  std::scoped_lock lock(m_tlsMutex);
+  return tls_renewal::blocksChanges(m_tlsPhase);
+}
+
+void WebServerManager::serviceTlsRenewal() {
+  bool reboot = false;
+  {
+    std::scoped_lock lock(m_tlsMutex);
+    if (tls_renewal::mustReboot(m_tlsPhase, esp_timer_get_time(), m_tlsDeadline)) {
+      if (m_tlsPhase == tls_renewal::Phase::Trial) {
+        storeRenewal("R"); // if this fails, the previous 'T' still causes fallback
+        m_tlsPhase = tls_renewal::Phase::Rollback;
+      }
+      reboot = true;
+    }
+  }
+  if (reboot) esp_restart();
+}
+
+esp_err_t WebServerManager::handleTlsRenewal(httpd_req_t* req) {
+  auto* instance = getInstance(req);
+  if (!instance) return httpd_resp_send_500(req);
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  const auto& config = instance->m_configManager.getConfig<espConfig::misc_config_t>();
+  if (!instance->m_httpsActive || !config.webAuthEnabled ||
+      config.webUsername.empty() || config.webPassword.size() < 12 ||
+      config.webPassword == WEB_AUTH_PASSWORD)
+    return sendJsonError(req, "TLS renewal requires active HTTPS and strong web authentication", "403 Forbidden");
+  if (!instance->basicAuth(req)) return sendAuthFailure(req);
+  std::unique_lock lock(instance->m_tlsMutex);
+  auto& phase = instance->m_tlsPhase;
+  if (req->method == HTTP_POST) {
+    char header[8]{}, query[64]{}, op[16]{}, contentType[48]{};
+    if (httpd_req_get_hdr_value_str(req, "X-TLS-Renew", header, sizeof(header)) != ESP_OK ||
+        strcmp(header, "1") != 0)
+      return sendJsonError(req, "Missing TLS renewal header", "403 Forbidden");
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "op", op, sizeof(op)) != ESP_OK ||
+        httpd_req_get_hdr_value_str(req, "Content-Type", contentType, sizeof(contentType)) != ESP_OK ||
+        strcmp(contentType, "application/octet-stream") != 0)
+      return sendJsonError(req, "Invalid renewal request");
+    const bool stage = strcmp(op, "stage") == 0;
+    const bool confirm = strcmp(op, "confirm") == 0;
+    if ((!stage && !confirm) ||
+        (stage && !tls_renewal::validLength(req->content_len)) ||
+        (confirm && req->content_len != 64))
+      return sendJsonError(req, "Invalid renewal operation or body length");
+    if (instance->m_otaInProgress || instance->m_otaCancelRequested)
+      return sendJsonError(req, "OTA active or server stopping", "409 Conflict");
+    // Never block the rollback watchdog waiting for a slow upload. There is
+    // only one synchronous HTTP handler; release the mutex during body receive.
+    // (A bounded socket receive is enforced by httpd.)
+    lock.unlock();
+    std::string body(req->content_len, '\0');
+    size_t read = 0;
+    while (read < body.size()) {
+      int n = httpd_req_recv(req, body.data() + read, body.size() - read);
+      if (n <= 0) return sendJsonError(req, "Incomplete renewal request");
+      read += n;
+    }
+    lock.lock();
+    if (stage) {
+      if (!tls_renewal::canStage(phase))
+        return sendJsonError(req, "Renewal already in progress", "409 Conflict");
+      if (!instance->m_configManager.validateHttpsRenewal(body, true))
+        return sendJsonError(req, "Certificate key, SAN, validity or storage check failed", "422 Unprocessable Entity");
+      if (!instance->startTlsWatchdog() || !storeRenewal("S" + body))
+        return sendJsonError(req, "Unable to stage certificate", "500 Internal Server Error");
+      instance->m_tlsToken = pemToken(body);
+      phase = tls_renewal::Phase::Staged;
+      instance->m_tlsLast = "staged";
+      instance->m_tlsDeadline = esp_timer_get_time() + tls_renewal::kRebootUs;
+    } else {
+      const auto current = pemToken(instance->m_configManager.getHttpsCertsConfig().serverCert);
+      if (phase == tls_renewal::Phase::Idle && !current.empty() && body == current) {
+        // Idempotent confirmation if the result of a previous commit was lost.
+      } else {
+        if (!tls_renewal::canConfirm(phase, esp_timer_get_time(), instance->m_tlsDeadline) ||
+            body != instance->m_tlsToken)
+          return sendJsonError(req, "No matching live TLS trial", "409 Conflict");
+        if (!instance->m_configManager.commitHttpsRenewal(instance->m_tlsTrialCert)) {
+          storeRenewal("R");
+          phase = tls_renewal::Phase::Rollback;
+          instance->m_tlsDeadline = esp_timer_get_time() + tls_renewal::kRebootUs;
+          return sendJsonError(req, "Certificate commit failed; recovering previous configuration", "500 Internal Server Error");
+        }
+        storeRenewal("C"); // if this fails, a reboot still uses the committed HTTPSDATA
+        phase = tls_renewal::Phase::Confirmed;
+        instance->m_tlsLast = "confirmed";
+        instance->m_tlsDeadline = esp_timer_get_time() + tls_renewal::kRebootUs;
+      }
+    }
+  }
+  const int64_t seconds = std::max<int64_t>(0, (instance->m_tlsDeadline - esp_timer_get_time()) / 1000000);
+  std::string result = JsonBuilder::object()
+    .addBool("success", true)
+    .addString("phase", phaseName(phase))
+    .addString("last", instance->m_tlsLast.c_str())
+    .addString("token", instance->m_tlsToken.c_str())
+    .addString("saved_token", pemToken(instance->m_configManager.getHttpsCertsConfig().serverCert).c_str())
+    .addNumber("seconds_remaining", seconds)
+    .toStringUnformatted();
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, result.c_str(), result.size());
+}
+
 esp_err_t WebServerManager::handleCertificateUpload(httpd_req_t *req) {
   WebServerManager *instance = getInstance(req);
+  if (!instance) return httpd_resp_send_500(req);
+  if (instance->tlsChangesBlocked()) return sendJsonError(req, "TLS renewal in progress", "409 Conflict");
   if(!instance->basicAuth(req)){
     return sendAuthFailure(req);
   }
@@ -3108,6 +3342,8 @@ esp_err_t WebServerManager::handleCertificateStatus(httpd_req_t *req) {
 
 esp_err_t WebServerManager::handleCertificateDelete(httpd_req_t *req) {
   WebServerManager *instance = getInstance(req);
+  if (!instance) return httpd_resp_send_500(req);
+  if (instance->tlsChangesBlocked()) return sendJsonError(req, "TLS renewal in progress", "409 Conflict");
   if(!instance->basicAuth(req)){
     return sendAuthFailure(req);
   }

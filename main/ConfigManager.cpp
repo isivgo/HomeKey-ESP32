@@ -14,6 +14,9 @@
 #include "esp_log_level.h"
 #include "fmt/ranges.h"
 #include "mbedtls/sha256.h"
+#include "mbedtls/oid.h"
+#include <tuple>
+#include <ctime>
 #include "mbedtls/x509.h"
 #include "msgpack.h"
 #include <LittleFS.h>
@@ -1529,6 +1532,60 @@ void ConfigManager::migrateMqttSslPemToDer() {
   if (saveConfigToNvs("MQTTSSLDATA")) {
     ESP_LOGI(TAG, "Migrated MQTT SSL certificates from PEM to DER");
   }
+}
+
+// The NAS validates the full chain and identity using the trusted CA before
+// staging and again over a real TLS connection before confirmation.
+bool ConfigManager::validateHttpsRenewal(const std::string& pem, bool checkTime) {
+    const auto& original = m_httpsCertsConfig;
+    if (!m_isInitialized || pem.empty() || pem.size() > 6144 ||
+        pem.find('\0') != std::string::npos ||
+        pem.size() + original.privateKey.size() + original.caCert.size() > 8000 ||
+        original.serverCert.empty() ||
+        !validateKeyCertPair(original.privateKey, pem, "HTTPS renewal"))
+        return false;
+    ScopedX509Crt previous, candidate;
+    if (mbedtls_x509_crt_parse(previous.get(), reinterpret_cast<const unsigned char*>(original.serverCert.c_str()),
+                               mbedtlsParseLen(original.serverCert)) != 0 ||
+        mbedtls_x509_crt_parse(candidate.get(), reinterpret_cast<const unsigned char*>(pem.c_str()),
+                               mbedtlsParseLen(pem)) != 0)
+        return false;
+    auto* a = previous.get();
+    auto* b = candidate.get();
+    // Require exactly the original SAN sequence (type and value), not just CN.
+    auto* sa = &a->subject_alt_names;
+    auto* sb = &b->subject_alt_names;
+    if (!sa->buf.p || !sb->buf.p) return false;
+    while (sa && sb) {
+        if (sa->buf.tag != sb->buf.tag || sa->buf.len != sb->buf.len ||
+            !sa->buf.p || !sb->buf.p || memcmp(sa->buf.p, sb->buf.p, sa->buf.len))
+            return false;
+        sa = sa->next;
+        sb = sb->next;
+    }
+    if (sa || sb) return false;
+    if (mbedtls_x509_crt_check_extended_key_usage(b, MBEDTLS_OID_SERVER_AUTH,
+                                                MBEDTLS_OID_SIZE(MBEDTLS_OID_SERVER_AUTH)) != 0)
+        return false;
+    const auto expiry = [](const mbedtls_x509_time& t) {
+        return std::make_tuple(t.year, t.mon, t.day, t.hour, t.min, t.sec);
+    };
+    if (expiry(b->valid_to) <= expiry(a->valid_to)) return false;
+    if (checkTime && std::time(nullptr) >= 1704067200 &&
+        (mbedtls_x509_time_is_future(&b->valid_from) ||
+         mbedtls_x509_time_is_past(&b->valid_to))) return false;
+    return true;
+}
+
+bool ConfigManager::commitHttpsRenewal(const std::string& pem) {
+    // The trial candidate has already been checked and verified by the client.
+    // Avoid losing the previous RAM copy on a failed NVS write.
+    std::string previous = m_httpsCertsConfig.serverCert;
+    m_httpsCertsConfig.serverCert = pem;
+    if (serialize<espConfig::https_certs_t>().size() <= 8192 &&
+        saveConfig<espConfig::https_certs_t>()) return true;
+    m_httpsCertsConfig.serverCert = std::move(previous);
+    return false;
 }
 
 bool ConfigManager::saveCertificate(espConfig::CertType certType, const std::string& certContent) {

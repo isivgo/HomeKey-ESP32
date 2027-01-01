@@ -1,0 +1,66 @@
+# Optional. Install as a Home Assistant package after configuring TLS MQTT
+# on the NAS. Never put the signing key or device web password in HA.
+mqtt:
+  sensor:
+    - name: "Puerta Calle Certificado HTTPS"
+      unique_id: puerta_calle_homekey_tls_renewal
+      state_topic: "homekey/puerta_calle/tls_renewal/status"
+      value_template: "{{ value_json.status }}"
+      json_attributes_topic: "homekey/puerta_calle/tls_renewal/status"
+      expire_after: 129600
+      icon: mdi:certificate
+
+template:
+  - sensor:
+      - name: "Puerta Calle Certificado HTTPS Días"
+        unique_id: puerta_calle_homekey_tls_days
+        unit_of_measurement: "d"
+        availability: >-
+          {{ state_attr('sensor.puerta_calle_certificado_https', 'days_remaining') is number }}
+        state: >-
+          {{ state_attr('sensor.puerta_calle_certificado_https', 'days_remaining') }}
+      - name: "Puerta Calle Certificado HTTPS Caducidad"
+        unique_id: puerta_calle_homekey_tls_expiration
+        device_class: timestamp
+        availability: >-
+          {{ as_datetime(state_attr('sensor.puerta_calle_certificado_https', 'expires_at'), none) is not none }}
+        state: >-
+          {{ as_datetime(state_attr('sensor.puerta_calle_certificado_https', 'expires_at'), none) }}
+
+automation:
+  - alias: "Puerta Calle - HomeKey - Supervisar certificado HTTPS"
+    id: puerta_calle_homekey_supervisar_certificado_https
+    triggers:
+      - trigger: state
+        entity_id: sensor.puerta_calle_certificado_https
+      - trigger: time_pattern
+        hours: "/1"
+      - trigger: homeassistant
+        event: start
+    actions:
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: >-
+                  {% set sensor = 'sensor.puerta_calle_certificado_https' %}
+                  {% set checked = as_timestamp(state_attr(sensor, 'checked_at'), 0) %}
+                  {% set days = state_attr(sensor, 'days_remaining') %}
+                  {{ states(sensor) in ['error', 'unknown', 'unavailable']
+                     or as_timestamp(now()) - checked > 129600
+                     or as_timestamp(now()) - checked < -300
+                     or (days is number and days <= 20) }}
+            sequence:
+              - action: persistent_notification.create
+                data:
+                  notification_id: puerta_calle_homekey_tls
+                  title: "Puerta Calle: revisar certificado HTTPS"
+                  message: >-
+                    Estado: {{ states('sensor.puerta_calle_certificado_https') }}.
+                    Días restantes: {{ state_attr('sensor.puerta_calle_certificado_https', 'days_remaining') | default('sin datos', true) }}.
+                    Última comprobación: {{ state_attr('sensor.puerta_calle_certificado_https', 'checked_at') }}.
+                    Revisa la tarea de renovación del NAS.
+        default:
+          - action: persistent_notification.dismiss
+            data:
+              notification_id: puerta_calle_homekey_tls
+    mode: restart

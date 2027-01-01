@@ -21,7 +21,7 @@ EXPECTED = [
 ]
 APP_OFF, APP_MAX = EXPECTED[2][3:5]
 FS_OFF, FS_SIZE = EXPECTED[4][3:5]
-VERSION = "1.0.0-rc.1"
+VERSION = "1.0.0-rc.2"
 
 
 def check(ok, error):

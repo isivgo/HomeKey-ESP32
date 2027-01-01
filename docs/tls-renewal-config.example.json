@@ -1,0 +1,15 @@
+{
+  "host": "192.168.22.132",
+  "port": 443,
+  "username": "REPLACE_WITH_WEB_USER",
+  "password": "REPLACE_WITH_STRONG_WEB_PASSWORD",
+  "root_ca": "/data/root-ca.crt",
+  "issuer_cert": "/data/issuer.crt",
+  "issuer_key": "/data/issuer.key",
+  "device_csr": "/data/homekey.csr",
+  "status_file": "/data/status.json",
+  "allow_online_root": false,
+  "renew_before_days": 45,
+  "validity_days": 365,
+  "mqtt": null
+}

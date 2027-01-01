@@ -4,6 +4,7 @@
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_timer.h"
+#include "TlsRenewalPolicy.hpp"
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -58,6 +59,8 @@ public:
   ~WebServerManager();
 
   void begin();
+  void prepareTlsRenewal();
+  void serviceTlsRenewal();
 
   /**
    * @brief Stops the web server and cleans up all resources.
@@ -139,6 +142,9 @@ private:
   static esp_err_t handleStaticFiles(httpd_req_t *req);
   static esp_err_t handleWebSocket(httpd_req_t *req);
   static esp_err_t handleOTAUpload(httpd_req_t *req);
+  static esp_err_t handleTlsRenewal(httpd_req_t *req);
+  bool tlsChangesBlocked();
+  bool startTlsWatchdog();
   static esp_err_t handleCertificateUpload(httpd_req_t *req);
   static esp_err_t handleCertificateStatus(httpd_req_t *req);
   static esp_err_t handleCertificateDelete(httpd_req_t *req);
@@ -225,6 +231,13 @@ private:
   bool m_isInitialized{false};
   std::atomic<bool> m_httpsActive{false};
 
+  std::mutex m_tlsMutex;
+  tls_renewal::Phase m_tlsPhase{tls_renewal::Phase::Idle};
+  std::string m_tlsTrialCert; // stable backing storage while the TLS server runs
+  std::string m_tlsToken;
+  std::string m_tlsLast{"none"};
+  esp_timer_handle_t m_tlsWatchdog{nullptr};
+  int64_t m_tlsDeadline{0};
   std::mutex m_authDigestMutex;
   std::string m_authDigest;
   std::string m_authDigestUser;

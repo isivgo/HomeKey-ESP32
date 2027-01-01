@@ -35,6 +35,9 @@ jobs:
           c++ -std=c++17 -Wall -Wextra -Werror -I main/include tests/ota_policy_test.cpp -o /tmp/ota_policy_test
           /tmp/ota_policy_test
           python3 tests/verify_ota_release_test.py
+          c++ -std=c++17 -Wall -Wextra -Werror -I main/include tests/tls_renewal_policy_test.cpp -o /tmp/tls_renewal_policy_test
+          /tmp/tls_renewal_policy_test
+          python3 tests/renew_https_test.py
 
       - name: Run DESFire host tests
         run: |
@@ -167,7 +170,7 @@ jobs:
             echo "idf=v5.5.5"
             echo "flash_layout=4MB upstream with_ota.csv"
             echo "flash_encryption=disabled"
-            echo "version=1.0.0-rc.1"
+            echo "version=1.0.0-rc.2"
             echo "distribution=release candidate; bench test only"
           } > firmware/BUILD.txt
           (cd firmware && sha256sum *.bin > SHA256SUMS.txt)

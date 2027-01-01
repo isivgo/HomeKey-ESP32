@@ -57,6 +57,9 @@ public:
     template <typename ConfigType>
     std::string updateFromJson(const std::string& json_string);
 
+    // Validate a replacement leaf/chain without changing the saved key or certificate.
+    bool validateHttpsRenewal(const std::string& pem, bool checkTime);
+    bool commitHttpsRenewal(const std::string& pem);
     bool saveCertificate(espConfig::CertType certType, const std::string& certContent);
     bool deleteCertificate(espConfig::CertType certType);
 
